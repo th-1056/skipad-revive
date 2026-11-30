@@ -5,7 +5,7 @@
 ## 当前进度
 - 2026-11-30 已完成原版 `Li_tiaotiao.2.2.apk` 静态架构拆解（确认其使用腾讯乐固加固、Kotlin+Coroutines+MMKV、零网络权限、逆序剪枝控件树与三元组弹窗规则）。
 - 2026-11-30 已从零完成 **SkipAd Revive v1.0.0-alpha**（`com.skipad.revive`），采用**单 APK 双态架构**：
-  1. **Root `UiAutomation` 守护进程**（`com.skipad.revive.daemon.SkipAdDaemon`）：通过 `app_process` 以 root 身份直连底层 `UiAutomation`，零系统无障碍槽位占用、零目标进程注入（不破坏小米 15 的 SukiSU Ultra + SUSFS 隐藏栈）。
+  1. **Root `UiAutomation` 守护进程**（`com.skipad.revive.daemon.SkipAdDaemon`）：通过 `app_process` 以 root 身份直连底层 `UiAutomation`，零系统无障碍槽位占用、零目标进程注入（兼容 KernelSU / SukiSU 等 Root 环境）。
   2. **三层零规则实时跳过引擎**：
      - 控件树逆序剪枝 + 严格开屏关键词正则（带冒号/句号/诱导词防误触 + 窗口归属包名强校验）；
      - 四角落（左上/右上/左下/右下，顶带 `2%–25%`、底带 `66%–98.5%` 覆盖贴底及底白条上方广告底角）View ID / 倒计时启发式 + 开屏中下部居中弹窗 `×` 关闭识别 + 青少年模式联合条件弹窗关闭；
@@ -43,3 +43,4 @@
 | 2026-11-30 | antigravity | 创建项目 |
 | 2026-11-30 | antigravity | 搭建 SkipAd Revive 工程，实现 Root UiAutomation 实时跳过引擎、四角落离线 OCR 兜底、控制面板 UI 并在小米 15 Android 16 真机实测通过 |
 | 2026-11-30 | antigravity | 添加 SukiSU `/data/adb/service.d/skipad_revive.sh` 开机自启脚本、控制面板自启开关与一键回滚脚本，并在小米 15 模拟开机实测通过 |
+| 2026-11-30 | antigravity | 补充 README.md、清理本机路径并推送至 GitHub 公开仓库 `th-1056/skipad-revive` |
