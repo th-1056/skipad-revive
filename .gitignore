@@ -1,0 +1,5 @@
+# 由 _shared\scripts\init-project.ps1 添加（2026-11-30）
+.claude/settings.local.json
+*.log
+dist/
+build/
