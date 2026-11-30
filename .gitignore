@@ -3,3 +3,11 @@
 *.log
 dist/
 build/
+app/build/
+.gradle/
+local.properties
+.idea/
+*.iml
+*.jks
+*.keystore
+

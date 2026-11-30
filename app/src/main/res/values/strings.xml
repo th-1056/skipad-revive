@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkipAd Revive</string>
+    <string name="title_apps">应用白名单与手势策略</string>
+    <string name="title_rules">可选兜底规则管理</string>
+</resources>

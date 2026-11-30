@@ -3,15 +3,38 @@
 每次收工更新这份文件，下一个接手的 agent（或你自己）先读它。
 
 ## 当前进度
-- 2026-11-30 项目创建。
+- 2026-11-30 已完成原版 `Li_tiaotiao.2.2.apk` 静态架构拆解（确认其使用腾讯乐固加固、Kotlin+Coroutines+MMKV、零网络权限、逆序剪枝控件树与三元组弹窗规则）。
+- 2026-11-30 已从零完成 **SkipAd Revive v1.0.0-alpha**（`com.skipad.revive`），采用**单 APK 双态架构**：
+  1. **Root `UiAutomation` 守护进程**（`com.skipad.revive.daemon.SkipAdDaemon`）：通过 `app_process` 以 root 身份直连底层 `UiAutomation`，零系统无障碍槽位占用、零目标进程注入（不破坏小米 15 的 SukiSU Ultra + SUSFS 隐藏栈）。
+  2. **三层零规则实时跳过引擎**：
+     - 控件树逆序剪枝 + 严格开屏关键词正则（带冒号/句号/诱导词防误触 + 窗口归属包名强校验）；
+     - 四角落（左上/右上/左下/右下，顶带 `2%–25%`、底带 `66%–98.5%` 覆盖贴底及底白条上方广告底角）View ID / 倒计时启发式 + 开屏中下部居中弹窗 `×` 关闭识别 + 青少年模式联合条件弹窗关闭；
+     - **四角落拼接局部截屏 + 离线 ML Kit 中英文 OCR 兜底**（100% 离线，APK 清单显式移除 `INTERNET` / `ACCESS_NETWORK_STATE` 权限）。
+  3. **纯离线 Material 3 控制面板**：一键启停守护进程、实时热更新策略开关、应用白名单/强制手势管理、可选兜底规则 JSON 导入导出、实时日志查看。
+- 2026-11-30 已在小米 15（Android 16 / API 36，1200x2670）真机编译、安装、运行并验证：
+  - `aapt2` 验证零网络权限；
+  - `UiAutomation` 39ms 连接成功，无障碍服务列表保持空白；
+  - 离线四角落 ML Kit OCR 初始化成功（`ocrReady: true`，80ms）；
+  - 真机冷启动实测：铁路 12306（56ms，`右上:tv_skip`）、知乎（130ms，`text:跳过5`）零规则秒跳，回归验证退场窗口零误触。
 
 ## 下一步
-- 
+- 日常使用中收集遇到的漏跳或新型弹窗（如摇一摇/特殊布局），按需微调正则、中下部弹窗关闭逻辑或补充极简规则。
+- 若用户需要重启手机后自动拉起守护进程，再按需补充可一键回滚的 SukiSU / KernelSU `service.sh` 自启脚本（当前尚未改动任何系统/启动脚本）。
+- 可在控制面板加入“节点抓取与四角落截图预览”页面，方便遇到顽固 App 时一键查看控件 ID/坐标。
 
 ## 约束与坑
-- 
+- **纯离线约束**：`AndroidManifest.xml` 中必须保留 `INTERNET` / `ACCESS_NETWORK_STATE` 的 `tools:node="remove"`，防止 ML Kit 传递引入网络权限。
+- **Android 16 `app_process` 中初始化 ML Kit 的三个关键条件**：
+  1. `app/build.gradle.kts` 必须开启 `packaging.jniLibs.useLegacyPackaging = true`，让 `libmlkit_google_ocr_pipeline.so` 解压到 `<apkDir>/lib/arm64`；
+  2. `app_process` 启动命令必须传 `-Djava.library.path=<apkDir>/lib/arm64`；
+  3. `ActivityThread.systemMain()` 必须在主线程（Main Looper）调用，且 `createPackageContext` 需包一层 `ContextWrapper` 覆写 `getApplicationContext() = this`。
+- **窗口过渡期防误触**：`getActiveWindowRoots(targetPackage = pkg)` 必须按包名过滤窗口，避免应用切换动画期间扫到退场白名单窗口。
+- **一键部署 / 回滚脚本**：
+  - 部署与启动：`pwsh -File scripts/deploy.ps1 -StartDaemon`
+  - 停止与清理回滚：`pwsh -File scripts/rollback.ps1`（加 `-UninstallApp` 同时卸载应用）
 
 ## 最近修改
 | 日期 | agent | 做了什么 |
 |---|---|---|
 | 2026-11-30 | antigravity | 创建项目 |
+| 2026-11-30 | antigravity | 搭建 SkipAd Revive 工程，实现 Root UiAutomation 实时跳过引擎、四角落离线 OCR 兜底、控制面板 UI 并在小米 15 Android 16 真机实测通过 |

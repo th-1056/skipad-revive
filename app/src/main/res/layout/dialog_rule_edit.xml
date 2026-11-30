@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <EditText
+        android:id="@+id/etRulePkg"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="目标应用包名（如 com.example.app）"
+        android:inputType="text" />
+
+    <EditText
+        android:id="@+id/etRuleAnchor"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:hint="定位锚点（文字、View ID 或 [l,t][r,b]）"
+        android:inputType="text" />
+
+    <EditText
+        android:id="@+id/etRuleAction"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:hint="关闭目标（文字、View ID 或 [l,t][r,b]）"
+        android:inputType="text" />
+
+    <EditText
+        android:id="@+id/etRuleNote"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:hint="备注（可选，例如：首页升级弹窗）"
+        android:inputType="text" />
+
+    <CheckBox
+        android:id="@+id/cbRuleUseBack"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="使用返回键关闭（GLOBAL_ACTION_BACK）" />
+</LinearLayout>

@@ -1,0 +1,460 @@
+package com.skipad.revive.daemon
+
+import android.graphics.Rect
+import android.os.Looper
+import android.os.Process
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.skipad.revive.shared.DaemonPaths
+import com.skipad.revive.shared.SkipConfig
+import com.skipad.revive.shared.SkipEventRecord
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * SkipAd Revive 守护进程入口（通过 Root app_process 直接从已安装 APK 中启动）。
+ *
+ * 启动命令示例：
+ *   CLASSPATH=$(pm path com.skipad.revive | cut -d: -f2) \
+ *   app_process / com.skipad.revive.daemon.SkipAdDaemon
+ */
+object SkipAdDaemon {
+
+    private const val APP_PACKAGE = "com.skipad.revive"
+    private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "SkipAd-Worker").apply { isDaemon = true }
+    }
+    private val visualWorker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "SkipAd-Visual").apply { isDaemon = true }
+    }
+
+    private lateinit var bridge: UiAutomationBridge
+    private lateinit var visualRecognizer: FourCornerVisualRecognizer
+
+    @Volatile
+    private var config: SkipConfig = SkipConfig()
+    private var lastConfigMtime: Long = -1L
+    private var lastConfigCheckMs: Long = 0L
+
+    @Volatile
+    private var currentPackage: String = ""
+    @Volatile
+    private var currentSessionId: Long = 0L
+    @Volatile
+    private var splashWindowUntilMs: Long = 0L
+    @Volatile
+    private var lastSkipAtMs: Long = 0L
+    @Volatile
+    private var lastScanAtMs: Long = 0L
+    @Volatile
+    private var sessionSkipped: Boolean = false
+
+    @Volatile
+    private var screenW: Int = 1200
+    @Volatile
+    private var screenH: Int = 2670
+
+    private val scanInFlight = AtomicBoolean(false)
+    private val visualInFlight = AtomicBoolean(false)
+
+    private val startedAtMs = System.currentTimeMillis()
+    private val totalSkips = AtomicInteger(0)
+    private val treeSkips = AtomicInteger(0)
+    private val visualSkips = AtomicInteger(0)
+    private val lastSkipSummary = AtomicLong(0L)
+    @Volatile
+    private var lastSkipText: String = "暂无记录"
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        if (Looper.getMainLooper() == null) {
+            @Suppress("DEPRECATION")
+            Looper.prepareMainLooper()
+        }
+
+        ensureBaseDir()
+        writePidFile()
+        reloadConfig(force = true)
+
+        log("=== SkipAdDaemon starting (pid=${Process.myPid()}, uid=${Process.myUid()}) ===")
+
+        bridge = UiAutomationBridge(::log)
+        if (!bridge.connect()) {
+            log("FATAL: Cannot connect UiAutomation, exiting.")
+            System.exit(1)
+            return
+        }
+
+        detectScreenSize()
+        log("Detected screen size: ${screenW}x${screenH}")
+
+        visualRecognizer = FourCornerVisualRecognizer(APP_PACKAGE, ::log)
+        // ActivityThread.systemMain() 必须在主线程执行；拿到 PackageContext 后再交由后台线程初始化 ML Kit
+        val pkgContext = try {
+            visualRecognizer.createAppContextForDaemon()
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            log("createAppContextForDaemon warning: ${cause.javaClass.simpleName}: ${cause.message}")
+            null
+        }
+        visualWorker.execute {
+            visualRecognizer.init(pkgContext)
+            writeStatsFile()
+        }
+
+        bridge.setOnAccessibilityEventListener { event ->
+            onAccessibilityEvent(event)
+        }
+
+        // 定期检查配置更新、节点抓取请求与状态心跳
+        worker.scheduleAtFixedRate({
+            try {
+                reloadConfig(force = false)
+                checkInspectRequest()
+            } catch (t: Throwable) {
+                log("Periodic housekeeping error: ${t.message}")
+            }
+        }, 1, 1, TimeUnit.SECONDS)
+
+        Runtime.getRuntime().addShutdownHook(Thread {
+            log("Shutdown hook triggered, disconnecting UiAutomation...")
+            visualRecognizer.close()
+            bridge.disconnect()
+            File(DaemonPaths.PID_FILE).delete()
+        })
+
+        writeStatsFile()
+        log("SkipAdDaemon is now live and watching all 4 corners.")
+        Looper.loop()
+    }
+
+    private fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val cfg = config
+        if (!cfg.enabled) return
+
+        val pkg = event.packageName?.toString()?.trim().orEmpty()
+        if (pkg.isEmpty()) return
+
+        val eventType = event.eventType
+        val now = System.currentTimeMillis()
+
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != currentPackage) {
+            // 排除系统输入法/音量条/悬浮通知切换对当前主 App 会话的干扰
+            if (pkg == "com.android.systemui" || pkg.contains("inputmethod") || pkg.contains("fcitx")) {
+                return
+            }
+            currentPackage = pkg
+            val sid = ++currentSessionId
+            sessionSkipped = false
+
+            if (pkg in cfg.whitelistPackages) {
+                splashWindowUntilMs = 0L
+                return
+            }
+
+            splashWindowUntilMs = now + cfg.splashWindowMs
+            log("Enter app: $pkg (session=$sid, splashWindow=${cfg.splashWindowMs}ms)")
+
+            triggerTreeScan(pkg, sid, isWindowStateChanged = true)
+
+            // 调度四角落离线 OCR 视觉兜底：仅在控件树未命中时触发（分别在 delay 与 delay+800ms 各最多看一次）
+            if (cfg.enableFourCornerVisualFallback) {
+                scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs)
+                scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs + 850L)
+            }
+            return
+        }
+
+        if (pkg in cfg.whitelistPackages) return
+
+        val inSplash = now <= splashWindowUntilMs
+        val isWindowChange = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (!inSplash && !isWindowChange) return
+
+        if (now - lastSkipAtMs < cfg.postSkipCooldownMs) return
+        if (now - lastScanAtMs < cfg.scanCooldownMs) return
+
+        triggerTreeScan(pkg, currentSessionId, isWindowStateChanged = isWindowChange)
+    }
+
+    private fun triggerTreeScan(pkg: String, sid: Long, isWindowStateChanged: Boolean) {
+        if (!scanInFlight.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                val cfg = config
+                if (!cfg.enabled || pkg != currentPackage || sid != currentSessionId) return@execute
+                val now = System.currentTimeMillis()
+                if (now - lastSkipAtMs < cfg.postSkipCooldownMs) return@execute
+                lastScanAtMs = now
+
+                val inSplash = now <= splashWindowUntilMs
+                if (!inSplash && !isWindowStateChanged) return@execute
+
+                val t0 = System.currentTimeMillis()
+                val roots = bridge.getActiveWindowRoots(targetPackage = pkg)
+                if (roots.isEmpty()) return@execute
+
+                val match = SkipMatcher.findMatch(
+                    roots = roots,
+                    packageName = pkg,
+                    inSplashWindow = inSplash,
+                    screenW = screenW,
+                    screenH = screenH,
+                    config = cfg
+                )
+
+                if (match != null) {
+                    val executed = executeMatch(match)
+                    val latency = System.currentTimeMillis() - t0
+                    if (executed) {
+                        sessionSkipped = true
+                        lastSkipAtMs = System.currentTimeMillis()
+                        totalSkips.incrementAndGet()
+                        treeSkips.incrementAndGet()
+                        recordSkipEvent(
+                            SkipEventRecord(
+                                timestampMs = lastSkipAtMs,
+                                packageName = pkg,
+                                method = match.method,
+                                detail = match.detail,
+                                latencyMs = latency,
+                                clickX = match.bounds.centerX(),
+                                clickY = match.bounds.centerY()
+                            )
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                log("Tree scan error ($pkg): ${t.message}")
+            } finally {
+                scanInFlight.set(false)
+            }
+        }
+    }
+
+    private fun scheduleVisualFallback(pkg: String, sid: Long, delayMs: Long) {
+        visualWorker.schedule({
+            if (!visualInFlight.compareAndSet(false, true)) return@schedule
+            try {
+                val cfg = config
+                if (!cfg.enabled || !cfg.enableFourCornerVisualFallback) return@schedule
+                if (pkg != currentPackage || sid != currentSessionId || sessionSkipped) return@schedule
+                if (!visualRecognizer.isReady) return@schedule
+                if (System.currentTimeMillis() > splashWindowUntilMs) return@schedule
+                if (System.currentTimeMillis() - lastSkipAtMs < cfg.postSkipCooldownMs) return@schedule
+
+                val bmp = bridge.takeScreenshot() ?: return@schedule
+                try {
+                    if (bmp.width > 0 && bmp.height > 0) {
+                        screenW = bmp.width
+                        screenH = bmp.height
+                    }
+                    val hit = visualRecognizer.scanFourCorners(bmp, cfg)
+                    if (hit != null && pkg == currentPackage && sid == currentSessionId && !sessionSkipped) {
+                        val cx = hit.screenRect.centerX()
+                        val cy = hit.screenRect.centerY()
+                        if (bridge.injectTap(cx.toFloat(), cy.toFloat())) {
+                            sessionSkipped = true
+                            lastSkipAtMs = System.currentTimeMillis()
+                            totalSkips.incrementAndGet()
+                            visualSkips.incrementAndGet()
+                            recordSkipEvent(
+                                SkipEventRecord(
+                                    timestampMs = lastSkipAtMs,
+                                    packageName = pkg,
+                                    method = "visual_4corner_ocr",
+                                    detail = "${hit.corner.label}:${hit.recognizedText}",
+                                    latencyMs = hit.elapsedMs,
+                                    clickX = cx,
+                                    clickY = cy
+                                )
+                            )
+                        }
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+            } catch (t: Throwable) {
+                log("Visual fallback error ($pkg): ${t.message}")
+            } finally {
+                visualInFlight.set(false)
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun executeMatch(match: MatchResult): Boolean {
+        if (match.useBack) {
+            return bridge.performBack()
+        }
+        val cx = match.bounds.centerX().toFloat()
+        val cy = match.bounds.centerY().toFloat()
+
+        if (!match.preferGesture && match.node != null) {
+            val clicked = try {
+                match.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Throwable) {
+                false
+            }
+            if (clicked) return true
+        }
+        // 节点点击失败或策略要求手势点击时，直接走底层 InputManager 注入真实触摸
+        return if (cx > 0f && cy > 0f) bridge.injectTap(cx, cy) else false
+    }
+
+    private fun detectScreenSize() {
+        val shot = bridge.takeScreenshot()
+        if (shot != null) {
+            screenW = shot.width
+            screenH = shot.height
+            shot.recycle()
+        }
+    }
+
+    private fun checkInspectRequest() {
+        val req = File(DaemonPaths.INSPECT_REQ_FILE)
+        if (!req.exists()) return
+        req.delete()
+        try {
+            val roots = bridge.getActiveWindowRoots()
+            val arr = JSONArray()
+            val list = ArrayList<AccessibilityNodeInfo>(128)
+            fun walk(n: AccessibilityNodeInfo?, d: Int) {
+                if (n == null || d > 20 || list.size >= 160) return
+                if (!n.isVisibleToUser) return
+                list.add(n)
+                val cnt = try { n.childCount } catch (_: Throwable) { 0 }
+                for (i in 0 until cnt) walk(try { n.getChild(i) } catch (_: Throwable) { null }, d + 1)
+            }
+            roots.forEach { walk(it, 0) }
+            for (n in list) {
+                val rect = Rect().also { n.getBoundsInScreen(it) }
+                val text = n.text?.toString().orEmpty()
+                val desc = n.contentDescription?.toString().orEmpty()
+                val rid = n.viewIdResourceName.orEmpty()
+                if (text.isEmpty() && desc.isEmpty() && rid.isEmpty()) continue
+                val corner = FourCornerGeometry.detectCorner(rect, screenW, screenH)?.label ?: ""
+                arr.put(JSONObject().apply {
+                    put("pkg", n.packageName?.toString().orEmpty())
+                    put("text", text)
+                    put("desc", desc)
+                    put("id", rid)
+                    put("clickable", n.isClickable)
+                    put("bounds", "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]")
+                    put("corner", corner)
+                })
+            }
+            val out = JSONObject().apply {
+                put("ts", System.currentTimeMillis())
+                put("currentPackage", currentPackage)
+                put("screen", "${screenW}x${screenH}")
+                put("nodes", arr)
+            }
+            File(DaemonPaths.INSPECT_OUT_FILE).writeText(out.toString(2), Charsets.UTF_8)
+            chmodWorldReadable(DaemonPaths.INSPECT_OUT_FILE)
+            log("Inspected ${arr.length()} nodes for $currentPackage")
+        } catch (t: Throwable) {
+            log("Inspect failed: ${t.message}")
+        }
+    }
+
+    private fun reloadConfig(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastConfigCheckMs < 1500L) return
+        lastConfigCheckMs = now
+        val file = File(DaemonPaths.CONFIG_FILE)
+        if (!file.exists()) {
+            file.writeText(config.toJsonString(), Charsets.UTF_8)
+            chmodWorldReadable(DaemonPaths.CONFIG_FILE)
+            lastConfigMtime = file.lastModified()
+            return
+        }
+        val mtime = file.lastModified()
+        if (force || mtime != lastConfigMtime) {
+            config = SkipConfig.loadFromFile(file)
+            lastConfigMtime = mtime
+            log("Config reloaded (enabled=${config.enabled}, splashWindow=${config.splashWindowMs}ms, visual4Corner=${config.enableFourCornerVisualFallback}, rules=${config.customRules.size})")
+        }
+    }
+
+    private fun recordSkipEvent(ev: SkipEventRecord) {
+        lastSkipSummary.set(ev.timestampMs)
+        lastSkipText = "${ev.packageName} [${ev.method}] ${ev.detail} (${ev.latencyMs}ms @ ${ev.clickX},${ev.clickY})"
+        log("SKIPPED -> $lastSkipText")
+        try {
+            FileWriter(DaemonPaths.EVENTS_FILE, true).use { fw ->
+                fw.append(ev.toJsonLine()).append('\n')
+            }
+            chmodWorldReadable(DaemonPaths.EVENTS_FILE)
+        } catch (_: Throwable) {
+        }
+        writeStatsFile()
+    }
+
+    private fun writeStatsFile() {
+        try {
+            val obj = JSONObject().apply {
+                put("pid", Process.myPid())
+                put("startedAtMs", startedAtMs)
+                put("updatedAtMs", System.currentTimeMillis())
+                put("screen", "${screenW}x${screenH}")
+                put("totalSkips", totalSkips.get())
+                put("treeSkips", treeSkips.get())
+                put("visualSkips", visualSkips.get())
+                put("ocrReady", if (::visualRecognizer.isInitialized) visualRecognizer.isReady else false)
+                put("ocrError", if (::visualRecognizer.isInitialized) visualRecognizer.initError ?: "" else "")
+                put("lastSkip", lastSkipText)
+                put("currentPackage", currentPackage)
+            }
+            File(DaemonPaths.STATS_FILE).writeText(obj.toString(2), Charsets.UTF_8)
+            chmodWorldReadable(DaemonPaths.STATS_FILE)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun ensureBaseDir() {
+        val dir = File(DaemonPaths.BASE_DIR)
+        if (!dir.exists()) dir.mkdirs()
+        chmod(DaemonPaths.BASE_DIR, "755")
+    }
+
+    private fun writePidFile() {
+        File(DaemonPaths.PID_FILE).writeText(Process.myPid().toString(), Charsets.UTF_8)
+        chmodWorldReadable(DaemonPaths.PID_FILE)
+    }
+
+    private fun log(msg: String) {
+        val line = "${timeFmt.format(Date())} $msg"
+        println(line)
+        try {
+            val f = File(DaemonPaths.LOG_FILE)
+            if (f.exists() && f.length() > 512 * 1024) {
+                f.writeText("")
+            }
+            FileWriter(f, true).use { it.append(line).append('\n') }
+            chmodWorldReadable(DaemonPaths.LOG_FILE)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun chmodWorldReadable(path: String) = chmod(path, "644")
+
+    private fun chmod(path: String, mode: String) {
+        try {
+            Runtime.getRuntime().exec(arrayOf("chmod", mode, path)).waitFor()
+        } catch (_: Throwable) {
+        }
+    }
+}

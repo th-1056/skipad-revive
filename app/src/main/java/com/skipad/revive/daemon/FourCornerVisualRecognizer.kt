@@ -1,0 +1,211 @@
+package com.skipad.revive.daemon
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.common.sdkinternal.MlKitContext
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.skipad.revive.shared.SkipConfig
+import java.util.concurrent.TimeUnit
+
+data class VisualMatchResult(
+    val corner: ScreenCorner,
+    val recognizedText: String,
+    val screenRect: Rect,
+    val elapsedMs: Long
+)
+
+/**
+ * 四角落离线视觉兜底识别器。
+ * 当某些开屏广告使用自绘 Canvas / 游戏视图 / 隐藏无障碍节点导致控件树读不到“跳过”时，
+ * 截取屏幕并裁出左上、右上、左下、右下四个角落，拼成一张紧凑的 2x2 小图，
+ * 仅调用一次本地离线中英文 OCR，即可在几十毫秒内覆盖全部四个角并将命中框精确还原回全屏坐标。
+ */
+class FourCornerVisualRecognizer(
+    private val appPackageName: String,
+    private val logger: (String) -> Unit
+) {
+    @Volatile
+    var isReady: Boolean = false
+        private set
+
+    @Volatile
+    var initError: String? = null
+        private set
+
+    private var recognizer: TextRecognizer? = null
+
+    /**
+     * 必须在主线程（Looper.getMainLooper()）上准备 PackageContext，随后初始化离线 ML Kit OCR。
+     */
+    fun init(appContext: Context? = null): Boolean {
+        return try {
+            val ctx = appContext ?: createAppContextForDaemon()
+            MlKitContext.initializeIfNeeded(ctx)
+            recognizer = TextRecognition.getClient(
+                ChineseTextRecognizerOptions.Builder().build()
+            )
+            isReady = true
+            initError = null
+            logger("FourCornerVisualRecognizer initialized (offline Chinese+Latin ML Kit OCR ready)")
+            true
+        } catch (t: Throwable) {
+            val root = unwrapCause(t)
+            isReady = false
+            initError = "${root.javaClass.simpleName}: ${root.message}"
+            logger("FourCornerVisualRecognizer init failed (tree engine unaffected): $initError")
+            root.printStackTrace()
+            false
+        }
+    }
+
+    private fun unwrapCause(t: Throwable): Throwable {
+        var cur: Throwable = t
+        while (cur.cause != null && cur.cause !== cur &&
+            (cur is java.lang.reflect.InvocationTargetException || cur.message == null)
+        ) {
+            cur = cur.cause!!
+        }
+        return cur
+    }
+
+    /**
+     * 在 Root app_process 主线程中通过 ActivityThread 获取本应用的 PackageContext，
+     * 以便 ML Kit 读取 APK 内打包的离线模型资源与 native 库。
+     */
+    fun createAppContextForDaemon(): Context {
+        val atClass = Class.forName("android.app.ActivityThread")
+        val currentMethod = atClass.getDeclaredMethod("currentActivityThread").apply { isAccessible = true }
+        var at = currentMethod.invoke(null)
+        if (at == null) {
+            val systemMain = atClass.getDeclaredMethod("systemMain").apply { isAccessible = true }
+            at = systemMain.invoke(null)
+        }
+        val getSysCtx = atClass.getDeclaredMethod("getSystemContext").apply { isAccessible = true }
+        val sysCtx = getSysCtx.invoke(at) as Context
+        val rawPkgCtx = sysCtx.createPackageContext(
+            appPackageName,
+            Context.CONTEXT_IGNORE_SECURITY or Context.CONTEXT_INCLUDE_CODE
+        )
+        // app_process 中没有真实 Application，createPackageContext().applicationContext 默认为 null，
+        // 包装一层 ContextWrapper 返回自身即可满足 ML Kit 对 ApplicationContext 的非空校验。
+        return object : android.content.ContextWrapper(rawPkgCtx) {
+            override fun getApplicationContext(): Context = this
+        }
+    }
+
+    /**
+     * 对整屏截图执行四角落拼接 OCR 识别。
+     * 注意：调用方负责决定是否回收传入的 fullScreen Bitmap。
+     */
+    fun scanFourCorners(fullScreen: Bitmap, config: SkipConfig): VisualMatchResult? {
+        val client = recognizer ?: return null
+        val startMs = System.currentTimeMillis()
+        val screenW = fullScreen.width
+        val screenH = fullScreen.height
+        if (screenW < 200 || screenH < 200) return null
+
+        val crops = FourCornerGeometry.cornerCropRects(screenW, screenH)
+        // 为兼顾识别率与速度，将每个角落适当缩放到 0.6 倍（1200x2670 屏幕上每角约 273x328，拼接图仅 ~566x676）
+        val scale = if (screenW >= 1000) 0.6f else 0.85f
+        val tileW = (crops.maxOf { it.second.width() } * scale).toInt().coerceAtLeast(64)
+        val tileH = (crops.maxOf { it.second.height() } * scale).toInt().coerceAtLeast(64)
+        val gap = 20
+
+        // 2x2 拼接布局：
+        // [0] TOP_RIGHT     [1] BOTTOM_RIGHT
+        // [2] TOP_LEFT      [3] BOTTOM_LEFT
+        val compositeW = tileW * 2 + gap * 3
+        val compositeH = tileH * 2 + gap * 3
+        val composite = Bitmap.createBitmap(compositeW, compositeH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(composite)
+        canvas.drawColor(Color.BLACK)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        data class TileMapping(
+            val corner: ScreenCorner,
+            val srcRect: Rect,
+            val dstRect: Rect
+        )
+
+        val mappings = ArrayList<TileMapping>(4)
+        val positions = listOf(
+            gap to gap,
+            gap * 2 + tileW to gap,
+            gap to gap * 2 + tileH,
+            gap * 2 + tileW to gap * 2 + tileH
+        )
+
+        for (i in crops.indices) {
+            val (corner, srcRect) = crops[i]
+            val (dx, dy) = positions[i]
+            val scaledW = (srcRect.width() * scale).toInt().coerceAtLeast(1)
+            val scaledH = (srcRect.height() * scale).toInt().coerceAtLeast(1)
+            val dstRect = Rect(dx, dy, dx + scaledW, dy + scaledH)
+            canvas.drawBitmap(fullScreen, srcRect, dstRect, paint)
+            mappings.add(TileMapping(corner, srcRect, dstRect))
+        }
+
+        return try {
+            val image = InputImage.fromBitmap(composite, 0)
+            val visionText = Tasks.await(client.process(image), 1200L, TimeUnit.MILLISECONDS)
+
+            for (block in visionText.textBlocks) {
+                for (line in block.lines) {
+                    val lineText = line.text.trim()
+                    val box = line.boundingBox ?: continue
+                    if (!SkipMatcher.isMatchSkipText(lineText, config)) continue
+
+                    // 根据中心点反查所属角落，再线性映射回原屏绝对坐标
+                    val cx = box.centerX()
+                    val cy = box.centerY()
+                    val mapping = mappings.firstOrNull { it.dstRect.contains(cx, cy) } ?: continue
+
+                    val invScale = 1f / scale
+                    val origLeft = mapping.srcRect.left + ((box.left - mapping.dstRect.left) * invScale).toInt()
+                    val origTop = mapping.srcRect.top + ((box.top - mapping.dstRect.top) * invScale).toInt()
+                    val origRight = mapping.srcRect.left + ((box.right - mapping.dstRect.left) * invScale).toInt()
+                    val origBottom = mapping.srcRect.top + ((box.bottom - mapping.dstRect.top) * invScale).toInt()
+
+                    val screenRect = Rect(
+                        origLeft.coerceIn(0, screenW - 1),
+                        origTop.coerceIn(0, screenH - 1),
+                        origRight.coerceIn(1, screenW),
+                        origBottom.coerceIn(1, screenH)
+                    )
+                    if (screenRect.width() >= 12 && screenRect.height() >= 12) {
+                        val elapsed = System.currentTimeMillis() - startMs
+                        return VisualMatchResult(
+                            corner = mapping.corner,
+                            recognizedText = lineText,
+                            screenRect = screenRect,
+                            elapsedMs = elapsed
+                        )
+                    }
+                }
+            }
+            null
+        } catch (t: Throwable) {
+            logger("4-corner OCR scan error: ${t.javaClass.simpleName}: ${t.message}")
+            null
+        } finally {
+            composite.recycle()
+        }
+    }
+
+    fun close() {
+        try {
+            recognizer?.close()
+        } catch (_: Throwable) {
+        }
+        recognizer = null
+        isReady = false
+    }
+}
