@@ -169,4 +169,69 @@ object RootDaemonController {
     fun clearLogs() {
         runSu(": > ${DaemonPaths.LOG_FILE}; : > ${DaemonPaths.EVENTS_FILE}")
     }
+
+    private const val BOOT_SCRIPT_PATH = "/data/adb/service.d/skipad_revive.sh"
+
+    private val BOOT_SCRIPT_CONTENT = """
+        #!/system/bin/sh
+        # SkipAd Revive boot auto-start script for KernelSU / SukiSU Ultra (/data/adb/service.d)
+        (
+          BASE_DIR="/data/local/tmp/skipad"
+          BOOT_LOG="${'$'}BASE_DIR/boot.log"
+          PID_FILE="${'$'}BASE_DIR/daemon.pid"
+          PKG="com.skipad.revive"
+          mkdir -p "${'$'}BASE_DIR" && chmod 755 "${'$'}BASE_DIR"
+          log_boot() { echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') ${'$'}1" >> "${'$'}BOOT_LOG"; chmod 644 "${'$'}BOOT_LOG" 2>/dev/null; }
+          log_boot "service.d triggered (pid=${'$'}${'$'})"
+          i=0
+          while [ "${'$'}(getprop sys.boot_completed)" != "1" ] && [ "${'$'}i" -lt 60 ]; do sleep 2; i=${'$'}((i + 1)); done
+          [ "${'$'}(getprop sys.boot_completed)" != "1" ] && { log_boot "abort: boot timeout"; exit 0; }
+          sleep 6
+          APK=""
+          j=0
+          while [ -z "${'$'}APK" ] && [ "${'$'}j" -lt 20 ]; do
+            APK="${'$'}(pm path "${'$'}PKG" 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')"
+            [ -n "${'$'}APK" ] && break
+            sleep 2; j=${'$'}((j + 1))
+          done
+          [ -z "${'$'}APK" ] || [ ! -f "${'$'}APK" ] && { log_boot "abort: package not found"; exit 0; }
+          if [ -f "${'$'}PID_FILE" ]; then
+            OLD_PID="${'$'}(cat "${'$'}PID_FILE" 2>/dev/null)"
+            if [ -n "${'$'}OLD_PID" ] && [ -d "/proc/${'$'}OLD_PID" ] && grep -a -q "SkipAdDaemon" "/proc/${'$'}OLD_PID/cmdline" 2>/dev/null; then
+              log_boot "already running (pid=${'$'}OLD_PID), skip"; exit 0
+            fi
+          fi
+          LIBDIR="${'$'}(dirname "${'$'}APK")/lib/arm64"
+          attempt=1
+          while [ "${'$'}attempt" -le 3 ]; do
+            log_boot "launching SkipAdDaemon (attempt ${'$'}attempt/3)"
+            nohup sh -c "CLASSPATH=\"${'$'}APK\" app_process -Djava.library.path=\"${'$'}LIBDIR\" / com.skipad.revive.daemon.SkipAdDaemon" >/dev/null 2>&1 </dev/null &
+            sleep 4
+            NEW_PID="${'$'}(cat "${'$'}PID_FILE" 2>/dev/null)"
+            if [ -n "${'$'}NEW_PID" ] && [ -d "/proc/${'$'}NEW_PID" ] && grep -a -q "SkipAdDaemon" "/proc/${'$'}NEW_PID/cmdline" 2>/dev/null; then
+              log_boot "success: SkipAdDaemon running (pid=${'$'}NEW_PID)"; exit 0
+            fi
+            sleep 6; attempt=${'$'}((attempt + 1))
+          done
+          log_boot "failed after 3 attempts"
+        ) &
+    """.trimIndent() + "\n"
+
+    fun isBootAutoStartEnabled(): Boolean {
+        val (code, out) = runSu("[ -x $BOOT_SCRIPT_PATH ] && echo YES || echo NO")
+        return code == 0 && out.trim() == "YES"
+    }
+
+    fun setBootAutoStartEnabled(enabled: Boolean): Boolean {
+        return if (enabled) {
+            val b64 = Base64.encodeToString(BOOT_SCRIPT_CONTENT.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            val cmd = "mkdir -p /data/adb/service.d && " +
+                "echo '$b64' | base64 -d > $BOOT_SCRIPT_PATH && " +
+                "chmod 755 $BOOT_SCRIPT_PATH && chown root:root $BOOT_SCRIPT_PATH && " +
+                "sh -n $BOOT_SCRIPT_PATH"
+            runSu(cmd).first == 0
+        } else {
+            runSu("rm -f $BOOT_SCRIPT_PATH").first == 0
+        }
+    }
 }

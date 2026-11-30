@@ -161,6 +161,12 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="全局优先使用底层坐标触摸注入" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swBootAutoStart"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="重启手机后自动拉起守护进程（SukiSU service.d）" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

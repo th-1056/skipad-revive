@@ -78,6 +78,27 @@ class MainActivity : AppCompatActivity() {
         binding.swTeenPopup.setOnCheckedChangeListener { _, _ -> saveSwitchChange() }
         binding.swPreferGesture.setOnCheckedChangeListener { _, _ -> saveSwitchChange() }
 
+        binding.swBootAutoStart.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
+            lifecycleScope.launch(Dispatchers.IO) {
+                val ok = RootDaemonController.setBootAutoStartEnabled(checked)
+                withContext(Dispatchers.Main) {
+                    if (ok) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (checked) "已开启重启自动拉起（/data/adb/service.d）" else "已关闭重启自动拉起",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        suppressSwitchCallbacks = true
+                        binding.swBootAutoStart.isChecked = !checked
+                        suppressSwitchCallbacks = false
+                        Toast.makeText(this@MainActivity, "写入 service.d 失败，请检查 Root 权限", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
         binding.btnApps.setOnClickListener {
             startActivity(Intent(this, AppsActivity::class.java))
         }
@@ -104,10 +125,11 @@ class MainActivity : AppCompatActivity() {
                 val cfg = RootDaemonController.loadConfig()
                 val stats = if (rootOk) RootDaemonController.readStats() else DaemonStats()
                 val log = if (rootOk) RootDaemonController.readDaemonLog(35) else "(尚未获取 Root 权限，请在 SukiSU Ultra / KernelSU 管理器中放行本应用)"
-                Quad(rootOk, cfg, stats, log)
+                val bootAuto = if (rootOk) RootDaemonController.isBootAutoStartEnabled() else false
+                RefreshData(rootOk, cfg, stats, log, bootAuto)
             }
 
-            val (rootOk, cfg, stats, log) = data
+            val (rootOk, cfg, stats, log, bootAuto) = data
             currentConfig = cfg
             isDaemonRunning = stats.running
 
@@ -117,6 +139,7 @@ class MainActivity : AppCompatActivity() {
             binding.swVisualFallback.isChecked = cfg.enableFourCornerVisualFallback
             binding.swTeenPopup.isChecked = cfg.enableTeenPopupSkip
             binding.swPreferGesture.isChecked = cfg.preferGestureClick
+            binding.swBootAutoStart.isChecked = bootAuto
             suppressSwitchCallbacks = false
 
             if (!rootOk) {
@@ -150,5 +173,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+    private data class RefreshData(
+        val rootOk: Boolean,
+        val cfg: SkipConfig,
+        val stats: DaemonStats,
+        val log: String,
+        val bootAutoStart: Boolean
+    )
 }

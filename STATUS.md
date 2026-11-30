@@ -16,10 +16,14 @@
   - `UiAutomation` 39ms 连接成功，无障碍服务列表保持空白；
   - 离线四角落 ML Kit OCR 初始化成功（`ocrReady: true`，80ms）；
   - 真机冷启动实测：铁路 12306（56ms，`右上:tv_skip`）、知乎（130ms，`text:跳过5`）零规则秒跳，回归验证退场窗口零误触。
+- 2026-11-30 已添加 **SukiSU Ultra 开机自启（`/data/adb/service.d/skipad_revive.sh`）** 与控制面板内“重启手机后自动拉起守护进程”开关：
+  - 后台子 shell 非阻塞运行，等待 `sys.boot_completed=1` 后动态通过 `pm path` 解析最新 APK 与 `lib/arm64` 路径，最多重试 3 次拉起并记录 `/data/local/tmp/skipad/boot.log`；
+  - 已在小米 15 上完成语法检查（`SYNTAX_OK`）与模拟开机拉起实测（PID `15502`，`ocrReady: true`）；
+  - 一键安装脚本 `scripts/install-autostart.ps1` 与一键回滚脚本 `scripts/rollback.ps1`（同步删除 `/data/adb/service.d/skipad_revive.sh` 并停机清理）已更新。
 
 ## 下一步
 - 日常使用中收集遇到的漏跳或新型弹窗（如摇一摇/特殊布局），按需微调正则、中下部弹窗关闭逻辑或补充极简规则。
-- 若用户需要重启手机后自动拉起守护进程，再按需补充可一键回滚的 SukiSU / KernelSU `service.sh` 自启脚本（当前尚未改动任何系统/启动脚本）。
+- 手机实际重启一次后，可在 `/data/local/tmp/skipad/boot.log` 或控制面板确认冷启动自启效果。
 - 可在控制面板加入“节点抓取与四角落截图预览”页面，方便遇到顽固 App 时一键查看控件 ID/坐标。
 
 ## 约束与坑
@@ -38,3 +42,4 @@
 |---|---|---|
 | 2026-11-30 | antigravity | 创建项目 |
 | 2026-11-30 | antigravity | 搭建 SkipAd Revive 工程，实现 Root UiAutomation 实时跳过引擎、四角落离线 OCR 兜底、控制面板 UI 并在小米 15 Android 16 真机实测通过 |
+| 2026-11-30 | antigravity | 添加 SukiSU `/data/adb/service.d/skipad_revive.sh` 开机自启脚本、控制面板自启开关与一键回滚脚本，并在小米 15 模拟开机实测通过 |
