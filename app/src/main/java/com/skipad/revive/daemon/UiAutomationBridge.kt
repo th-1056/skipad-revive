@@ -117,7 +117,8 @@ class UiAutomationBridge(
         val info = automation.serviceInfo ?: AccessibilityServiceInfo()
         info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_SCROLLED
         // feedbackType 置 0：避免部分 ROM（如 HyperOS/MIUI）在开启无障碍反馈后出现音量条滞留
         info.feedbackType = 0
         info.notificationTimeout = 50L

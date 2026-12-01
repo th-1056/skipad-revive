@@ -218,7 +218,8 @@ data class SkipEventRecord(
     val detail: String,
     val latencyMs: Long,
     val clickX: Int,
-    val clickY: Int
+    val clickY: Int,
+    val viewId: String = ""
 ) {
     fun toJsonLine(): String = JSONObject().apply {
         put("ts", timestampMs)
@@ -228,6 +229,7 @@ data class SkipEventRecord(
         put("latencyMs", latencyMs)
         put("x", clickX)
         put("y", clickY)
+        if (viewId.isNotEmpty()) put("viewId", viewId)
     }.toString()
 
     companion object {
@@ -240,7 +242,8 @@ data class SkipEventRecord(
                 detail = o.optString("detail"),
                 latencyMs = o.optLong("latencyMs"),
                 clickX = o.optInt("x"),
-                clickY = o.optInt("y")
+                clickY = o.optInt("y"),
+                viewId = o.optString("viewId", "")
             )
         } catch (_: Throwable) {
             null

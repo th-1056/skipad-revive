@@ -20,6 +20,10 @@
   - 后台子 shell 非阻塞运行，等待 `sys.boot_completed=1` 后动态通过 `pm path` 解析最新 APK 与 `lib/arm64` 路径，最多重试 3 次拉起并记录 `/data/local/tmp/skipad/boot.log`；
   - 已在小米 15 上完成语法检查（`SYNTAX_OK`）与模拟开机拉起实测（PID `15502`，`ocrReady: true`）；
   - 一键安装脚本 `scripts/install-autostart.ps1` 与一键回滚脚本 `scripts/rollback.ps1`（同步删除 `/data/adb/service.d/skipad_revive.sh` 并停机清理）已更新。
+- 2026-12-01 发布 **v1.0.1-alpha** 修复日常浏览误触问题（基于 24 小时 41 条真机日志实证分析：28 次误触 100% 来自 `tree_corner_countdown` 裸数字 + `count`/`ad` 宽泛词根，并由系统浮层假切换与未提前收窗放大）：
+  - `SkipMatcher.kt`：倒计时启发式改为强制带秒单位 `^[1-9]\s*[sS秒]$`，移除 `count`/`ad` 宽泛子串，仅保留 `splash`/`skip`/`countdown`；单会话开屏跳过与居中弹窗关闭各限一次；命中结果携带 `viewId`。
+  - `UiAutomationBridge.kt` & `SkipAdDaemon.kt`：接入 `TYPE_VIEW_SCROLLED` 实现“用户滑动即收窗”，完成开屏跳过后自动缩短剩余窗口；内置瞬态系统浮层忽略表（音量条/负一屏/搜索/权限/输入法等不改写 `currentPackage`）+ 非桌面 10 秒内短时回切冷却。
+  - 小米 15 真机正反双测通过：B 站国际版（含音量浮层 + 列表上滑）0 误触且滑动即收窗；知乎冷启动正常跳过 `跳过5`（`id=btn_skip`）。
 
 ## 下一步
 - 日常使用中收集遇到的漏跳或新型弹窗（如摇一摇/特殊布局），按需微调正则、中下部弹窗关闭逻辑或补充极简规则。
@@ -44,3 +48,4 @@
 | 2026-11-30 | antigravity | 搭建 SkipAd Revive 工程，实现 Root UiAutomation 实时跳过引擎、四角落离线 OCR 兜底、控制面板 UI 并在小米 15 Android 16 真机实测通过 |
 | 2026-11-30 | antigravity | 添加 SukiSU `/data/adb/service.d/skipad_revive.sh` 开机自启脚本、控制面板自启开关与一键回滚脚本，并在小米 15 模拟开机实测通过 |
 | 2026-11-30 | antigravity | 补充 README.md、清理本机路径并推送至 GitHub 公开仓库 `th-1056/skipad-revive` |
+| 2026-12-01 | antigravity | v1.0.1-alpha：修复应用内正常浏览误触（收紧倒计时正则与词根、滑动/跳过即收窗、隔离瞬态系统浮层与短时回切冷却），小米 15 正反双测通过 |

@@ -11,8 +11,8 @@ android {
         applicationId = "com.skipad.revive"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0-alpha"
+        versionCode = 2
+        versionName = "1.0.1-alpha"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

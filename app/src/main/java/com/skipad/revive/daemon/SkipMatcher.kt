@@ -11,7 +11,8 @@ data class MatchResult(
     val method: String,
     val detail: String,
     val useBack: Boolean = false,
-    val preferGesture: Boolean = false
+    val preferGesture: Boolean = false,
+    val viewId: String = ""
 )
 
 /**
@@ -28,8 +29,8 @@ object SkipMatcher {
         option = RegexOption.IGNORE_CASE
     )
 
-    // 纯倒计时格式（例如 "5s"、"4秒"、"3"），仅在位于四角落且具备广告上下文特征时使用
-    private val PURE_COUNTDOWN_REGEX = Regex("""^\d\s*[sS秒]?$""")
+    // 严格倒计时格式：必须明确带秒单位（如 "5s"、"4秒"），彻底禁止匹配不带单位的裸数字（防止误点评论数/点赞数/标签页角标）
+    private val STRICT_COUNTDOWN_REGEX = Regex("""^[1-9]\s*[sS秒]$""")
 
     // 常见开屏广告跳过按钮的 View ID 词根（结合四角落几何约束可显著降低误判）
     private val SKIP_VIEW_ID_TOKENS = listOf(
@@ -74,11 +75,15 @@ object SkipMatcher {
     /**
      * 对一组窗口根节点执行匹配。
      * @param inSplashWindow 是否处于刚进入该 App 的开屏时间窗内
+     * @param splashAlreadySkipped 本次会话是否已完成过一次开屏跳过（完成后不再重复触发开屏规则）
+     * @param popupAlreadyClosed 本次会话是否已关闭过一次居中活动弹窗（防止重复误点）
      */
     fun findMatch(
         roots: List<AccessibilityNodeInfo>,
         packageName: String,
         inSplashWindow: Boolean,
+        splashAlreadySkipped: Boolean,
+        popupAlreadyClosed: Boolean,
         screenW: Int,
         screenH: Int,
         config: SkipConfig
@@ -104,8 +109,8 @@ object SkipMatcher {
             }
         }
 
-        // 3. 零规则开屏实时匹配（仅在开屏时间窗内启用，彻底杜绝正常浏览时的误触）
-        if (inSplashWindow) {
+        // 3. 零规则开屏实时匹配（仅在开屏时间窗内且尚未完成开屏跳过时启用）
+        if (inSplashWindow && !splashAlreadySkipped) {
             // 3a. 强文本 / 描述词正则匹配（覆盖 70%~85% 开屏广告）
             for (node in nodes) {
                 val matchedLabel = matchSplashKeyword(node, config) ?: continue
@@ -117,11 +122,12 @@ object SkipMatcher {
                     bounds = rect,
                     method = "tree_keyword",
                     detail = matchedLabel,
-                    preferGesture = forceGesture
+                    preferGesture = forceGesture,
+                    viewId = node.viewIdResourceName.orEmpty()
                 )
             }
 
-            // 3b. 四角落 View ID & 倒计时启发式（解决纯图标/无文字或纯数字倒计时按钮）
+            // 3b. 四角落 View ID & 严格带单位倒计时启发式
             if (config.enableCornerIdHeuristic) {
                 for (node in nodes) {
                     val resId = node.viewIdResourceName?.lowercase() ?: ""
@@ -138,18 +144,22 @@ object SkipMatcher {
                                 bounds = targetRect,
                                 method = "tree_corner_id",
                                 detail = "${corner.label}:$matchedToken",
-                                preferGesture = forceGesture
+                                preferGesture = forceGesture,
+                                viewId = resId
                             )
                         }
                     }
 
-                    // 纯倒计时数字（如 "4s" / "3秒"），要求同时带有广告/开屏相关的 ID 或类名特征，防止误点正常角标
+                    // 严格倒计时（必须带 s/秒，例如 "4s" / "3秒"），且 ID/类名必须含明确开屏词根，杜绝 count/ad 误判
                     val text = node.text?.toString()?.trim().orEmpty()
-                    if (text.isNotEmpty() && text.length <= 4 && PURE_COUNTDOWN_REGEX.matches(text)) {
+                    if (text.isNotEmpty() && text.length <= 4 && STRICT_COUNTDOWN_REGEX.matches(text)) {
                         val cls = node.className?.toString()?.lowercase().orEmpty()
-                        val hasSplashHint = resId.contains("splash") || resId.contains("ad") ||
-                            resId.contains("skip") || resId.contains("count") ||
-                            cls.contains("countdown") || cls.contains("skip") || cls.contains("splash")
+                        val hasSplashHint = resId.contains("splash") ||
+                            resId.contains("skip") ||
+                            resId.contains("countdown") ||
+                            cls.contains("countdown") ||
+                            cls.contains("skip") ||
+                            cls.contains("splash")
                         if (hasSplashHint) {
                             val clickTarget = promoteToClickableAncestor(node)
                             val targetRect = Rect().also { clickTarget.getBoundsInScreen(it) }
@@ -159,7 +169,8 @@ object SkipMatcher {
                                     bounds = targetRect,
                                     method = "tree_corner_countdown",
                                     detail = "${corner.label}:$text",
-                                    preferGesture = forceGesture
+                                    preferGesture = forceGesture,
+                                    viewId = resId
                                 )
                             }
                         }
@@ -168,8 +179,8 @@ object SkipMatcher {
             }
         }
 
-        // 4. 开屏期中下部居中弹窗 × 关闭按钮（对应淘宝/京东/航旅纵横等启动后立刻弹出的活动/红包卡片）
-        if (inSplashWindow && config.enableCornerIdHeuristic) {
+        // 4. 开屏期中下部居中弹窗 × 关闭按钮（每会话最多触发一次，对应淘宝/京东/航旅纵横/美团等启动后活动卡片）
+        if (inSplashWindow && !popupAlreadyClosed && config.enableCornerIdHeuristic) {
             for (node in nodes) {
                 val rect = Rect().also { node.getBoundsInScreen(it) }
                 if (!isCenterBottomPopupCloseRect(rect, screenW, screenH)) continue
@@ -191,7 +202,8 @@ object SkipMatcher {
                             bounds = targetRect,
                             method = "popup_center_close",
                             detail = if (labelHit) "居中弹窗关闭:${desc.ifEmpty { text }}" else "居中弹窗ID:${rid.substringAfterLast('/')}",
-                            preferGesture = forceGesture
+                            preferGesture = forceGesture,
+                            viewId = rid
                         )
                     }
                 }

@@ -32,7 +32,36 @@ import java.util.concurrent.atomic.AtomicLong
 object SkipAdDaemon {
 
     private const val APP_PACKAGE = "com.skipad.revive"
+    private const val REENTRY_COOLDOWN_MS = 10_000L
+    private const val SCROLL_GUARD_MIN_STAY_MS = 350L
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    // 瞬态系统浮层与系统组件：弹出/消失时绝不改写 currentPackage，防止浏览中途因调音量/通知/负一屏而重开 5.5 秒开屏窗
+    private val TRANSIENT_SYSTEM_PACKAGES = setOf(
+        "com.android.systemui",
+        "miui.systemui.plugin",
+        "com.miui.misound",
+        "com.miui.notification",
+        "com.miui.aod",
+        "com.miui.tsmclient",
+        "com.miui.freeform",
+        "com.miui.personalassistant",
+        "com.miui.screenshot",
+        "com.miui.securityinputmethod",
+        "com.android.quicksearchbox",
+        "com.android.permissioncontroller",
+        "com.google.android.gms",
+        "com.sukisu.ultra"
+    )
+
+    private val LAUNCHER_PACKAGES = setOf(
+        "com.miui.home",
+        "com.android.launcher",
+        "com.android.launcher3",
+        "com.google.android.apps.nexuslauncher"
+    )
+
+    private val lastExitAtByPkg = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "SkipAd-Worker").apply { isDaemon = true }
@@ -54,6 +83,8 @@ object SkipAdDaemon {
     @Volatile
     private var currentSessionId: Long = 0L
     @Volatile
+    private var enteredPackageAtMs: Long = 0L
+    @Volatile
     private var splashWindowUntilMs: Long = 0L
     @Volatile
     private var lastSkipAtMs: Long = 0L
@@ -61,6 +92,8 @@ object SkipAdDaemon {
     private var lastScanAtMs: Long = 0L
     @Volatile
     private var sessionSkipped: Boolean = false
+    @Volatile
+    private var sessionPopupClosed: Boolean = false
 
     @Volatile
     private var screenW: Int = 1200
@@ -141,6 +174,13 @@ object SkipAdDaemon {
         Looper.loop()
     }
 
+    private fun isTransientOverlay(pkg: String): Boolean {
+        return pkg in TRANSIENT_SYSTEM_PACKAGES ||
+            pkg.contains("inputmethod") ||
+            pkg.contains("fcitx") ||
+            pkg.startsWith("com.miui.accessibility")
+    }
+
     private fun onAccessibilityEvent(event: AccessibilityEvent) {
         val cfg = config
         if (!cfg.enabled) return
@@ -151,26 +191,53 @@ object SkipAdDaemon {
         val eventType = event.eventType
         val now = System.currentTimeMillis()
 
+        // 用户开始在当前 App 内滚动内容 -> 说明已处于正常浏览状态，立刻关闭开屏扫描窗
+        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && pkg == currentPackage) {
+            if (splashWindowUntilMs > now && now - enteredPackageAtMs >= SCROLL_GUARD_MIN_STAY_MS) {
+                splashWindowUntilMs = 0L
+                log("User scrolled in $pkg -> closed splash window early")
+            }
+            return
+        }
+
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != currentPackage) {
-            // 排除系统输入法/音量条/悬浮通知切换对当前主 App 会话的干扰
-            if (pkg == "com.android.systemui" || pkg.contains("inputmethod") || pkg.contains("fcitx")) {
+            // 排除系统音量条/输入法/悬浮通知/负一屏等瞬态浮层，绝不改写当前主 App 会话
+            if (isTransientOverlay(pkg)) {
                 return
             }
+
+            val prevPkg = currentPackage
+            if (prevPkg.isNotEmpty() && prevPkg !in LAUNCHER_PACKAGES) {
+                lastExitAtByPkg[prevPkg] = now
+            }
+
             currentPackage = pkg
+            enteredPackageAtMs = now
             val sid = ++currentSessionId
             sessionSkipped = false
+            sessionPopupClosed = false
 
-            if (pkg in cfg.whitelistPackages) {
+            if (pkg in cfg.whitelistPackages || pkg in LAUNCHER_PACKAGES) {
                 splashWindowUntilMs = 0L
                 return
             }
 
+            // 非桌面来源且离开同一 App 不足 10 秒就切回（例如临时跳了一下授权/分享弹窗）-> 不重开 5.5 秒开屏窗
+            val lastExit = lastExitAtByPkg[pkg] ?: 0L
+            val awayMs = if (lastExit > 0L) now - lastExit else Long.MAX_VALUE
+            val cameFromLauncher = prevPkg in LAUNCHER_PACKAGES || prevPkg.isEmpty()
+            if (!cameFromLauncher && awayMs in 1L..REENTRY_COOLDOWN_MS) {
+                splashWindowUntilMs = 0L
+                log("Quick re-entry to $pkg (away=${awayMs}ms, from=$prevPkg) -> skip splash window")
+                return
+            }
+
             splashWindowUntilMs = now + cfg.splashWindowMs
-            log("Enter app: $pkg (session=$sid, splashWindow=${cfg.splashWindowMs}ms)")
+            log("Enter app: $pkg (session=$sid, from=$prevPkg, splashWindow=${cfg.splashWindowMs}ms)")
 
             triggerTreeScan(pkg, sid, isWindowStateChanged = true)
 
-            // 调度四角落离线 OCR 视觉兜底：仅在控件树未命中时触发（分别在 delay 与 delay+800ms 各最多看一次）
+            // 调度四角落离线 OCR 视觉兜底：仅在控件树未命中时触发（分别在 delay 与 delay+850ms 各最多看一次）
             if (cfg.enableFourCornerVisualFallback) {
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs)
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs + 850L)
@@ -178,7 +245,7 @@ object SkipAdDaemon {
             return
         }
 
-        if (pkg in cfg.whitelistPackages) return
+        if (pkg != currentPackage || pkg in cfg.whitelistPackages || isTransientOverlay(pkg)) return
 
         val inSplash = now <= splashWindowUntilMs
         val isWindowChange = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
@@ -211,6 +278,8 @@ object SkipAdDaemon {
                     roots = roots,
                     packageName = pkg,
                     inSplashWindow = inSplash,
+                    splashAlreadySkipped = sessionSkipped,
+                    popupAlreadyClosed = sessionPopupClosed,
                     screenW = screenW,
                     screenH = screenH,
                     config = cfg
@@ -220,8 +289,17 @@ object SkipAdDaemon {
                     val executed = executeMatch(match)
                     val latency = System.currentTimeMillis() - t0
                     if (executed) {
-                        sessionSkipped = true
                         lastSkipAtMs = System.currentTimeMillis()
+                        if (match.method == "popup_center_close") {
+                            sessionPopupClosed = true
+                            // 居中开屏弹窗关闭后直接收窗，避免残留时间窗内再扫
+                            splashWindowUntilMs = 0L
+                        } else if (match.method.startsWith("tree_")) {
+                            sessionSkipped = true
+                            // 开屏跳过完成后缩短剩余窗口至最多 2.5s（仅留给可能紧随其后的居中活动弹窗）
+                            val cap = lastSkipAtMs + 2500L
+                            if (splashWindowUntilMs > cap) splashWindowUntilMs = cap
+                        }
                         totalSkips.incrementAndGet()
                         treeSkips.incrementAndGet()
                         recordSkipEvent(
@@ -232,7 +310,8 @@ object SkipAdDaemon {
                                 detail = match.detail,
                                 latencyMs = latency,
                                 clickX = match.bounds.centerX(),
-                                clickY = match.bounds.centerY()
+                                clickY = match.bounds.centerY(),
+                                viewId = match.viewId
                             )
                         )
                     }
@@ -269,6 +348,8 @@ object SkipAdDaemon {
                         if (bridge.injectTap(cx.toFloat(), cy.toFloat())) {
                             sessionSkipped = true
                             lastSkipAtMs = System.currentTimeMillis()
+                            val cap = lastSkipAtMs + 2500L
+                            if (splashWindowUntilMs > cap) splashWindowUntilMs = cap
                             totalSkips.incrementAndGet()
                             visualSkips.incrementAndGet()
                             recordSkipEvent(
@@ -391,7 +472,8 @@ object SkipAdDaemon {
 
     private fun recordSkipEvent(ev: SkipEventRecord) {
         lastSkipSummary.set(ev.timestampMs)
-        lastSkipText = "${ev.packageName} [${ev.method}] ${ev.detail} (${ev.latencyMs}ms @ ${ev.clickX},${ev.clickY})"
+        val idTag = if (ev.viewId.isNotEmpty()) " id=${ev.viewId.substringAfterLast('/')}" else ""
+        lastSkipText = "${ev.packageName} [${ev.method}] ${ev.detail}$idTag (${ev.latencyMs}ms @ ${ev.clickX},${ev.clickY})"
         log("SKIPPED -> $lastSkipText")
         try {
             FileWriter(DaemonPaths.EVENTS_FILE, true).use { fw ->
