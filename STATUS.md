@@ -37,9 +37,8 @@
   2. `app_process` 启动命令必须传 `-Djava.library.path=<apkDir>/lib/arm64`；
   3. `ActivityThread.systemMain()` 必须在主线程（Main Looper）调用，且 `createPackageContext` 需包一层 `ContextWrapper` 覆写 `getApplicationContext() = this`。
 - **窗口过渡期防误触**：`getActiveWindowRoots(targetPackage = pkg)` 必须按包名过滤窗口，避免应用切换动画期间扫到退场白名单窗口。
-- **一键部署 / 回滚脚本**：
+- **一键部署脚本**：
   - 部署与启动：`pwsh -File scripts/deploy.ps1 -StartDaemon`
-  - 停止与清理回滚：`pwsh -File scripts/rollback.ps1`（加 `-UninstallApp` 同时卸载应用）
 
 ## 最近修改
 | 日期 | agent | 做了什么 |
@@ -49,3 +48,4 @@
 | 2026-11-30 | antigravity | 添加 SukiSU `/data/adb/service.d/skipad_revive.sh` 开机自启脚本、控制面板自启开关与一键回滚脚本，并在小米 15 模拟开机实测通过 |
 | 2026-11-30 | antigravity | 补充 README.md、清理本机路径并推送至 GitHub 公开仓库 `th-1056/skipad-revive` |
 | 2026-12-01 | antigravity | v1.0.1-alpha：修复应用内正常浏览误触（收紧倒计时正则与词根、滑动/跳过即收窗、隔离瞬态系统浮层与短时回切冷却），小米 15 正反双测通过 |
+| 2026-12-03 | antigravity | 清理 `scripts/rollback.ps1`（移入回收站并同步移除文档引用），双推 GitHub 与 Forgejo |

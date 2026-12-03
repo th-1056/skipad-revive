@@ -65,16 +65,6 @@ pwsh -File scripts/install-autostart.ps1 -TestRun
 
 也可以直接在手机端 **SkipAd Revive** 主界面打开「重启手机后自动拉起守护进程」开关（需先在 Root 管理器中放行本应用超级用户权限）。
 
-### 一键停止与回滚清理
-
-```powershell
-# 移除开机自启脚本、停止守护进程并清理 /data/local/tmp/skipad
-pwsh -File scripts/rollback.ps1
-
-# 如需同时卸载应用
-pwsh -File scripts/rollback.ps1 -UninstallApp
-```
-
 ---
 
 ## 运行目录说明（设备端）
