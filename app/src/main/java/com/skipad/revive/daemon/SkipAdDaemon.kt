@@ -36,7 +36,7 @@ object SkipAdDaemon {
     private const val SCROLL_GUARD_MIN_STAY_MS = 350L
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
-    // 瞬态系统浮层与系统组件：弹出/消失时绝不改写 currentPackage，防止浏览中途因调音量/通知/负一屏而重开 5.5 秒开屏窗
+    // 瞬态系统浮层与系统组件：弹出/消失时绝不改写 currentPackage，防止浏览中途因调音量/通知/负一屏/权限框/传送门而重开 5.5 秒开屏窗
     private val TRANSIENT_SYSTEM_PACKAGES = setOf(
         "com.android.systemui",
         "miui.systemui.plugin",
@@ -48,6 +48,11 @@ object SkipAdDaemon {
         "com.miui.personalassistant",
         "com.miui.screenshot",
         "com.miui.securityinputmethod",
+        "com.miui.contentextension",
+        "com.miui.voiceassist",
+        "com.lbe.security.miui",
+        "com.android.intentresolver",
+        "com.android.shell",
         "com.android.quicksearchbox",
         "com.android.permissioncontroller",
         "com.google.android.gms",
@@ -111,14 +116,30 @@ object SkipAdDaemon {
     @Volatile
     private var lastSkipText: String = "暂无记录"
 
+    @Volatile
+    private var cachedPkgContext: android.content.Context? = null
+    private val housekeepInFlight = AtomicBoolean(false)
+
     @JvmStatic
     fun main(args: Array<String>) {
         if (Looper.getMainLooper() == null) {
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
         }
+        val mainThread = Looper.getMainLooper().thread
+
+        // 全局后台线程异常隔离墙：替换 app_process 默认的 KillApplicationHandler，
+        // 防止第三方库（如 ML Kit 内部辅助 HandlerThread）偶发非致命异常直接杀死整个守护进程。
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            log("Uncaught exception on thread [${thread.name}]: ${throwable.javaClass.simpleName}: ${throwable.message}")
+            if (thread === mainThread || throwable is OutOfMemoryError) {
+                throwable.printStackTrace()
+                System.exit(1)
+            }
+        }
 
         ensureBaseDir()
+        lockOomScoreAdj()
         writePidFile()
         reloadConfig(force = true)
 
@@ -135,8 +156,8 @@ object SkipAdDaemon {
         log("Detected screen size: ${screenW}x${screenH}")
 
         visualRecognizer = FourCornerVisualRecognizer(APP_PACKAGE, ::log)
-        // ActivityThread.systemMain() 必须在主线程执行；拿到 PackageContext 后再交由后台线程初始化 ML Kit
-        val pkgContext = try {
+        // ActivityThread.systemMain() 必须在主线程执行；拿到 DE PackageContext 后交由后台线程初始化 ML Kit
+        cachedPkgContext = try {
             visualRecognizer.createAppContextForDaemon()
         } catch (t: Throwable) {
             val cause = t.cause ?: t
@@ -144,7 +165,7 @@ object SkipAdDaemon {
             null
         }
         visualWorker.execute {
-            visualRecognizer.init(pkgContext)
+            visualRecognizer.init(cachedPkgContext)
             writeStatsFile()
         }
 
@@ -152,15 +173,8 @@ object SkipAdDaemon {
             onAccessibilityEvent(event)
         }
 
-        // 定期检查配置更新、节点抓取请求与状态心跳
-        worker.scheduleAtFixedRate({
-            try {
-                reloadConfig(force = false)
-                checkInspectRequest()
-            } catch (t: Throwable) {
-                log("Periodic housekeeping error: ${t.message}")
-            }
-        }, 1, 1, TimeUnit.SECONDS)
+        // 纯事件驱动架构（零后台轮询定时器）：
+        // 配置热更新与节点抓取改为在收到真实窗口事件时按需懒检查，息屏与空闲期间 0 定时器唤醒。
 
         Runtime.getRuntime().addShutdownHook(Thread {
             log("Shutdown hook triggered, disconnecting UiAutomation...")
@@ -170,8 +184,30 @@ object SkipAdDaemon {
         })
 
         writeStatsFile()
-        log("SkipAdDaemon is now live and watching all 4 corners.")
+        log("SkipAdDaemon is now live (event-driven, 0 background timers) and watching all 4 corners.")
         Looper.loop()
+    }
+
+    private fun lockOomScoreAdj() {
+        try {
+            File("/proc/self/oom_score_adj").writeText("-900")
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun maybeTriggerHousekeep(now: Long) {
+        if (now - lastConfigCheckMs < 2000L) return
+        if (!housekeepInFlight.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                reloadConfig(force = false)
+                checkInspectRequest()
+            } catch (t: Throwable) {
+                log("Housekeep error: ${t.message}")
+            } finally {
+                housekeepInFlight.set(false)
+            }
+        }
     }
 
     private fun isTransientOverlay(pkg: String): Boolean {
@@ -182,6 +218,9 @@ object SkipAdDaemon {
     }
 
     private fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val now = System.currentTimeMillis()
+        maybeTriggerHousekeep(now)
+
         val cfg = config
         if (!cfg.enabled) return
 
@@ -189,7 +228,6 @@ object SkipAdDaemon {
         if (pkg.isEmpty()) return
 
         val eventType = event.eventType
-        val now = System.currentTimeMillis()
 
         // 用户开始在当前 App 内滚动内容 -> 说明已处于正常浏览状态，立刻关闭开屏扫描窗
         if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && pkg == currentPackage) {
@@ -331,7 +369,10 @@ object SkipAdDaemon {
                 val cfg = config
                 if (!cfg.enabled || !cfg.enableFourCornerVisualFallback) return@schedule
                 if (pkg != currentPackage || sid != currentSessionId || sessionSkipped) return@schedule
-                if (!visualRecognizer.isReady) return@schedule
+                if (!visualRecognizer.isReady) {
+                    if (!visualRecognizer.init(cachedPkgContext)) return@schedule
+                    writeStatsFile()
+                }
                 if (System.currentTimeMillis() > splashWindowUntilMs) return@schedule
                 if (System.currentTimeMillis() - lastSkipAtMs < cfg.postSkipCooldownMs) return@schedule
 

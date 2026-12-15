@@ -13,6 +13,7 @@ object DaemonPaths {
     const val EVENTS_FILE = "$BASE_DIR/events.jsonl"
     const val INSPECT_REQ_FILE = "$BASE_DIR/inspect.req"
     const val INSPECT_OUT_FILE = "$BASE_DIR/inspect.json"
+    const val STOPPED_FLAG_FILE = "$BASE_DIR/daemon.stopped"
 }
 
 data class CustomRule(

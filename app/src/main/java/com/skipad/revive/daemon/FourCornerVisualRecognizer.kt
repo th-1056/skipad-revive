@@ -1,6 +1,7 @@
 package com.skipad.revive.daemon
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -94,11 +95,69 @@ class FourCornerVisualRecognizer(
             appPackageName,
             Context.CONTEXT_IGNORE_SECURITY or Context.CONTEXT_INCLUDE_CODE
         )
-        // app_process 中没有真实 Application，createPackageContext().applicationContext 默认为 null，
-        // 包装一层 ContextWrapper 返回自身即可满足 ML Kit 对 ApplicationContext 的非空校验。
-        return object : android.content.ContextWrapper(rawPkgCtx) {
+        // 关键修复（Direct Boot / FBE 锁屏期防崩溃）：
+        // 手机重启后首次输入锁屏密码前，凭据加密区（CE: /data/user/0/）不可读写，
+        // 若直接传 CE Context，ML Kit 后台统计线程调用 SharedPrefManager.getMlSdkInstanceId()
+        // 会抛出 IllegalStateException 并触发 KillApplicationHandler 杀死整个 app_process。
+        // 切换到设备加密区（DE: /data/user_de/0/），并附加内存级 SharedPreferences 兜底，彻底免疫 FBE 锁屏崩溃。
+        val dePkgCtx = rawPkgCtx.createDeviceProtectedStorageContext() ?: rawPkgCtx
+        val memPrefs = java.util.concurrent.ConcurrentHashMap<String, InMemorySharedPreferences>()
+        return object : android.content.ContextWrapper(dePkgCtx) {
             override fun getApplicationContext(): Context = this
+            override fun isDeviceProtectedStorage(): Boolean = true
+            override fun createDeviceProtectedStorageContext(): Context = this
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+                val key = name ?: "default"
+                return try {
+                    super.getSharedPreferences(key, mode)
+                } catch (_: Throwable) {
+                    memPrefs.getOrPut(key) { InMemorySharedPreferences() }
+                }
+            }
         }
+    }
+
+    /**
+     * 纯内存级 SharedPreferences 兜底实现，确保极端情况下（例如 DE 目录权限受限或早期启动阶段）
+     * ML Kit 读写实例 ID 永不抛出异常、零磁盘唤醒。
+     */
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val map = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        override fun getAll(): MutableMap<String, *> = HashMap(map)
+        override fun getString(key: String?, defValue: String?): String? = (map[key] as? String) ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = key != null && map.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = HashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply { if (key != null) pending[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply { if (key != null) pending[key] = values?.toSet() }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?): SharedPreferences.Editor = apply { if (key != null) pending[key] = null }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                if (clearAll) map.clear()
+                for ((k, v) in pending) {
+                    if (v == null) map.remove(k) else map[k] = v
+                }
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
     }
 
     /**

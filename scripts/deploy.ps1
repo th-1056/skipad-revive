@@ -1,6 +1,7 @@
 param(
     [switch]$SkipBuild,
-    [switch]$StartDaemon
+    [switch]$StartDaemon,
+    [string]$Device = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,16 +17,21 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "Gradle build failed" }
 }
 
+if ($Device -match ":") {
+    adb connect $Device | Out-Null
+}
+$adbArgs = if ($Device) { @("-s", $Device) } else { @() }
+
 $apk = "$PSScriptRoot\..\app\build\outputs\apk\debug\app-debug.apk"
-Write-Host "[2/3] Installing APK to connected device..." -ForegroundColor Cyan
-adb install -r $apk
+Write-Host "[2/3] Installing APK to device..." -ForegroundColor Cyan
+& adb @adbArgs install -r $apk
 if ($LASTEXITCODE -ne 0) { throw "adb install failed" }
 
 if ($StartDaemon) {
     Write-Host "[3/3] Starting Root UiAutomation daemon..." -ForegroundColor Cyan
     @'
 pkill -f com.skipad.revive.daemon.SkipAdDaemon 2>/dev/null
-rm -f /data/local/tmp/skipad/daemon.pid
+rm -f /data/local/tmp/skipad/daemon.pid /data/local/tmp/skipad/daemon.stopped
 mkdir -p /data/local/tmp/skipad && chmod 755 /data/local/tmp/skipad
 APK=$(pm path com.skipad.revive | head -n 1 | cut -d: -f2)
 LIBDIR="$(dirname "$APK")/lib/arm64"
@@ -34,5 +40,5 @@ sleep 3
 cat /data/local/tmp/skipad/daemon.pid 2>/dev/null
 echo ""
 tail -n 20 /data/local/tmp/skipad/daemon.log 2>/dev/null
-'@ | adb shell su
+'@ | & adb @adbArgs shell su
 }

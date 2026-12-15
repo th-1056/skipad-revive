@@ -58,11 +58,12 @@ object RootDaemonController {
         }
         val nativeLibDir = context.applicationInfo.nativeLibraryDir ?: "${File(apkPath).parent}/lib/arm64"
 
-        // 先停止旧实例，确保单实例运行
-        stopDaemon()
+        // 先停止旧实例，确保单实例运行（非用户手动关闭，清除 stopped 标记）
+        stopDaemon(manualStop = false)
 
         val startCmd = buildString {
             append("mkdir -p ${DaemonPaths.BASE_DIR} && chmod 755 ${DaemonPaths.BASE_DIR} && ")
+            append("rm -f ${DaemonPaths.STOPPED_FLAG_FILE} && ")
             append("nohup sh -c 'CLASSPATH=\"$apkPath\" app_process -Djava.library.path=\"$nativeLibDir\" / com.skipad.revive.daemon.SkipAdDaemon' ")
             append(">/dev/null 2>&1 </dev/null &")
         }
@@ -81,8 +82,11 @@ object RootDaemonController {
         return Result.failure(IllegalStateException("守护进程未能在 3 秒内就绪。\n$logTail"))
     }
 
-    fun stopDaemon(): Boolean {
+    fun stopDaemon(manualStop: Boolean = false): Boolean {
         val cmd = buildString {
+            if (manualStop) {
+                append("mkdir -p ${DaemonPaths.BASE_DIR} && touch ${DaemonPaths.STOPPED_FLAG_FILE}; ")
+            }
             append("if [ -f ${DaemonPaths.PID_FILE} ]; then ")
             append("p=\$(cat ${DaemonPaths.PID_FILE}); ")
             append("kill \"\$p\" 2>/dev/null; sleep 0.2; kill -9 \"\$p\" 2>/dev/null; ")
@@ -92,6 +96,11 @@ object RootDaemonController {
         }
         val (code, _) = runSu(cmd)
         return code == 0
+    }
+
+    fun isManuallyStopped(): Boolean {
+        val (code, out) = runSu("[ -f ${DaemonPaths.STOPPED_FLAG_FILE} ] && echo YES || echo NO")
+        return code == 0 && out.trim() == "YES"
     }
 
     fun loadConfig(): SkipConfig {
@@ -174,15 +183,17 @@ object RootDaemonController {
 
     private val BOOT_SCRIPT_CONTENT = """
         #!/system/bin/sh
-        # SkipAd Revive boot auto-start script for KernelSU / SukiSU Ultra (/data/adb/service.d)
+        # SkipAd Revive one-shot boot auto-start script (/data/adb/service.d) — zero resident shell process
         (
           BASE_DIR="/data/local/tmp/skipad"
           BOOT_LOG="${'$'}BASE_DIR/boot.log"
           PID_FILE="${'$'}BASE_DIR/daemon.pid"
+          STOP_FLAG="${'$'}BASE_DIR/daemon.stopped"
           PKG="com.skipad.revive"
           mkdir -p "${'$'}BASE_DIR" && chmod 755 "${'$'}BASE_DIR"
+          rm -f "${'$'}STOP_FLAG"
           log_boot() { echo "${'$'}(date '+%Y-%m-%d %H:%M:%S') ${'$'}1" >> "${'$'}BOOT_LOG"; chmod 644 "${'$'}BOOT_LOG" 2>/dev/null; }
-          log_boot "service.d triggered (pid=${'$'}${'$'})"
+          log_boot "service.d one-shot triggered (pid=${'$'}${'$'})"
           i=0
           while [ "${'$'}(getprop sys.boot_completed)" != "1" ] && [ "${'$'}i" -lt 60 ]; do sleep 2; i=${'$'}((i + 1)); done
           [ "${'$'}(getprop sys.boot_completed)" != "1" ] && { log_boot "abort: boot timeout"; exit 0; }
@@ -198,22 +209,25 @@ object RootDaemonController {
           if [ -f "${'$'}PID_FILE" ]; then
             OLD_PID="${'$'}(cat "${'$'}PID_FILE" 2>/dev/null)"
             if [ -n "${'$'}OLD_PID" ] && [ -d "/proc/${'$'}OLD_PID" ] && grep -a -q "SkipAdDaemon" "/proc/${'$'}OLD_PID/cmdline" 2>/dev/null; then
-              log_boot "already running (pid=${'$'}OLD_PID), skip"; exit 0
+              log_boot "already running (pid=${'$'}OLD_PID), exit"; exit 0
             fi
           fi
           LIBDIR="${'$'}(dirname "${'$'}APK")/lib/arm64"
           attempt=1
-          while [ "${'$'}attempt" -le 3 ]; do
-            log_boot "launching SkipAdDaemon (attempt ${'$'}attempt/3)"
+          while [ "${'$'}attempt" -le 4 ]; do
+            log_boot "launching SkipAdDaemon (attempt ${'$'}attempt/4)"
             nohup sh -c "CLASSPATH=\"${'$'}APK\" app_process -Djava.library.path=\"${'$'}LIBDIR\" / com.skipad.revive.daemon.SkipAdDaemon" >/dev/null 2>&1 </dev/null &
             sleep 4
             NEW_PID="${'$'}(cat "${'$'}PID_FILE" 2>/dev/null)"
             if [ -n "${'$'}NEW_PID" ] && [ -d "/proc/${'$'}NEW_PID" ] && grep -a -q "SkipAdDaemon" "/proc/${'$'}NEW_PID/cmdline" 2>/dev/null; then
-              log_boot "success: SkipAdDaemon running (pid=${'$'}NEW_PID)"; exit 0
+              echo -900 > "/proc/${'$'}NEW_PID/oom_score_adj" 2>/dev/null
+              log_boot "success: SkipAdDaemon running (pid=${'$'}NEW_PID), one-shot script exiting"
+              exit 0
             fi
+            log_boot "attempt ${'$'}attempt did not stay alive, retrying in 6s..."
             sleep 6; attempt=${'$'}((attempt + 1))
           done
-          log_boot "failed after 3 attempts"
+          log_boot "failed after 4 attempts (BOOT_COMPLETED receiver will retry after unlock)"
         ) &
     """.trimIndent() + "\n"
 

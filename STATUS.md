@@ -24,6 +24,13 @@
   - `SkipMatcher.kt`：倒计时启发式改为强制带秒单位 `^[1-9]\s*[sS秒]$`，移除 `count`/`ad` 宽泛子串，仅保留 `splash`/`skip`/`countdown`；单会话开屏跳过与居中弹窗关闭各限一次；命中结果携带 `viewId`。
   - `UiAutomationBridge.kt` & `SkipAdDaemon.kt`：接入 `TYPE_VIEW_SCROLLED` 实现“用户滑动即收窗”，完成开屏跳过后自动缩短剩余窗口；内置瞬态系统浮层忽略表（音量条/负一屏/搜索/权限/输入法等不改写 `currentPackage`）+ 非桌面 10 秒内短时回切冷却。
   - 小米 15 真机正反双测通过：B 站国际版（含音量浮层 + 列表上滑）0 误触且滑动即收窗；知乎冷启动正常跳过 `跳过5`（`id=btn_skip`）。
+- 2026-12-15 发布 **v1.0.2-alpha** 根治重启锁屏期崩溃导致的掉线与后台耗电隐患（零常驻脚本架构）：
+  - **根因（系统 `/data/system/dropbox` 堆栈证实）**：重启后未输入锁屏密码前（FBE CE 区未解密），ML Kit 内部线程读写 `SharedPreferences` 抛 `IllegalStateException` 触发 `KillApplicationHandler` 在启动 16ms 后杀死 `app_process`，若超过 25s 才解锁（或清晨自动重启）则 3 次重试耗尽永久退出。
+  - **根治与续航优化**：
+    1. `FourCornerVisualRecognizer.kt`：ML Kit 上下文切换至 `createDeviceProtectedStorageContext()`（DE 区 `/data/user_de/0/`，锁屏前即可读写）并附加 `InMemorySharedPreferences` 兜底；`SkipAdDaemon.kt` 增加全局 `UncaughtExceptionHandler` 隔离辅助线程异常，锁定 `oom_score_adj=-900`。
+    2. **纯事件驱动（0 后台定时器）**：移除 `SkipAdDaemon` 原每秒 1 次的 `scheduleAtFixedRate` 轮询（每天减少 86,400 次唤醒），配置热更新改为收到窗口事件时按需懒检查，息屏期 0 唤醒；补充 `com.lbe.security.miui`、`com.miui.contentextension`、`com.miui.voiceassist`、`com.android.intentresolver` 到瞬态忽略表。
+    3. **零常驻双触发自启**：`service.d/skipad_revive.sh` 保持一次性拉起后立即 `exit 0`（零常驻 shell）；新增清单接收器 `BootAndUpgradeReceiver`（仅响应 `BOOT_COMPLETED` 首次解锁单次兜底与 `MY_PACKAGE_REPLACED` APK 覆盖升级自动平滑重启，执行完即销毁）。
+  - 小米 15 真机验证通过：`com.google.mlkit.internal.xml` 已落盘至 `/data/user_de/0/`，`service.d` 一次拉起后零残留脚本，`SkipAdDaemon` 正常运行（`ocrReady: true`）。
 
 ## 下一步
 - 日常使用中收集遇到的漏跳或新型弹窗（如摇一摇/特殊布局），按需微调正则、中下部弹窗关闭逻辑或补充极简规则。
@@ -35,7 +42,7 @@
 - **Android 16 `app_process` 中初始化 ML Kit 的三个关键条件**：
   1. `app/build.gradle.kts` 必须开启 `packaging.jniLibs.useLegacyPackaging = true`，让 `libmlkit_google_ocr_pipeline.so` 解压到 `<apkDir>/lib/arm64`；
   2. `app_process` 启动命令必须传 `-Djava.library.path=<apkDir>/lib/arm64`；
-  3. `ActivityThread.systemMain()` 必须在主线程（Main Looper）调用，且 `createPackageContext` 需包一层 `ContextWrapper` 覆写 `getApplicationContext() = this`。
+  3. `ActivityThread.systemMain()` 必须在主线程（Main Looper）调用，`createPackageContext` 必须切到 `createDeviceProtectedStorageContext()`（防止重启未输锁屏密码前 FBE CE 区未解密崩溃）并包装 `ContextWrapper` 覆写 `getApplicationContext() = this`。
 - **窗口过渡期防误触**：`getActiveWindowRoots(targetPackage = pkg)` 必须按包名过滤窗口，避免应用切换动画期间扫到退场白名单窗口。
 - **一键部署脚本**：
   - 部署与启动：`pwsh -File scripts/deploy.ps1 -StartDaemon`
@@ -49,3 +56,4 @@
 | 2026-11-30 | antigravity | 补充 README.md、清理本机路径并推送至 GitHub 公开仓库 `th-1056/skipad-revive` |
 | 2026-12-01 | antigravity | v1.0.1-alpha：修复应用内正常浏览误触（收紧倒计时正则与词根、滑动/跳过即收窗、隔离瞬态系统浮层与短时回切冷却），小米 15 正反双测通过 |
 | 2026-12-03 | antigravity | 清理 `scripts/rollback.ps1`（移入回收站并同步移除文档引用），双推 GitHub 与 Forgejo |
+| 2026-12-15 | antigravity | v1.0.2-alpha：切换 ML Kit 至 DE 存储根治重启锁屏期 FBE 崩溃、移除内部 1s 轮询定时器改为纯事件驱动、新增零常驻 `BootAndUpgradeReceiver`，小米 15 无线实测通过 |

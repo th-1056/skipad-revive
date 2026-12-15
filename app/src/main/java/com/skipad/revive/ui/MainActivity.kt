@@ -34,7 +34,7 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 val msg = withContext(Dispatchers.IO) {
                     if (isDaemonRunning) {
-                        RootDaemonController.stopDaemon()
+                        RootDaemonController.stopDaemon(manualStop = true)
                         "已停止守护进程"
                     } else {
                         RootDaemonController.saveConfig(currentConfig)
