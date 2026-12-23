@@ -33,7 +33,7 @@ object SkipAdDaemon {
 
     private const val APP_PACKAGE = "com.skipad.revive"
     private const val REENTRY_COOLDOWN_MS = 10_000L
-    private const val SCROLL_GUARD_MIN_STAY_MS = 350L
+    private const val SCROLL_GUARD_MIN_STAY_MS = 800L
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     // 瞬态系统浮层与系统组件：弹出/消失时绝不改写 currentPackage，防止浏览中途因调音量/通知/负一屏/权限框/传送门而重开 5.5 秒开屏窗
@@ -126,6 +126,13 @@ object SkipAdDaemon {
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
         }
+
+        // 离线单图测试模式：app_process ... SkipAdDaemon --test-image /data/local/tmp/skipad/test.jpg
+        if (args.size >= 2 && args[0] == "--test-image") {
+            runOfflineImageTest(args[1])
+            return
+        }
+
         val mainThread = Looper.getMainLooper().thread
 
         // 全局后台线程异常隔离墙：替换 app_process 默认的 KillApplicationHandler，
@@ -188,6 +195,34 @@ object SkipAdDaemon {
         Looper.loop()
     }
 
+    private fun runOfflineImageTest(imagePath: String) {
+        val bmp = android.graphics.BitmapFactory.decodeFile(imagePath)
+        if (bmp == null) {
+            println("TEST_ERROR: failed to decode bitmap $imagePath")
+            System.exit(2)
+            return
+        }
+        val rec = FourCornerVisualRecognizer(APP_PACKAGE) { println(it) }
+        val ctx = rec.createAppContextForDaemon()
+        if (!rec.init(ctx)) {
+            println("TEST_ERROR: OCR init failed: ${rec.initError}")
+            System.exit(3)
+            return
+        }
+        val cfg = SkipConfig()
+        val hit = rec.scanFourCorners(bmp, cfg)
+        if (hit != null) {
+            val nx = "%.3f".format(hit.screenRect.centerX().toFloat() / bmp.width)
+            val ny = "%.3f".format(hit.screenRect.centerY().toFloat() / bmp.height)
+            println("TEST_HIT: corner=${hit.corner.label} text='${hit.recognizedText}' rect=${hit.screenRect} center=(${hit.screenRect.centerX()},${hit.screenRect.centerY()}) norm=($nx,$ny) elapsed=${hit.elapsedMs}ms")
+        } else {
+            println("TEST_MISS: no skip button matched in 4 corners (image=${bmp.width}x${bmp.height})")
+        }
+        rec.close()
+        bmp.recycle()
+        System.exit(0)
+    }
+
     private fun lockOomScoreAdj() {
         try {
             File("/proc/self/oom_score_adj").writeText("-900")
@@ -229,11 +264,15 @@ object SkipAdDaemon {
 
         val eventType = event.eventType
 
-        // 用户开始在当前 App 内滚动内容 -> 说明已处于正常浏览状态，立刻关闭开屏扫描窗
+        // 用户开始在当前 App 内真实滚动内容 -> 说明已处于正常浏览状态，立刻关闭开屏扫描窗
+        // 要求实际滚离顶部或有明显滚动位移，避免酷安等 App 底层 RecyclerView 初始化加载发出假滚动事件导致提前关窗
         if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && pkg == currentPackage) {
-            if (splashWindowUntilMs > now && now - enteredPackageAtMs >= SCROLL_GUARD_MIN_STAY_MS) {
+            val realScroll = event.scrollY > 80 ||
+                event.fromIndex > 0 ||
+                kotlin.math.abs(event.scrollDeltaY) > 40
+            if (realScroll && splashWindowUntilMs > now && now - enteredPackageAtMs >= SCROLL_GUARD_MIN_STAY_MS) {
                 splashWindowUntilMs = 0L
-                log("User scrolled in $pkg -> closed splash window early")
+                log("User scrolled in $pkg (y=${event.scrollY}, dy=${event.scrollDeltaY}, from=${event.fromIndex}) -> closed splash window early")
             }
             return
         }
@@ -275,10 +314,11 @@ object SkipAdDaemon {
 
             triggerTreeScan(pkg, sid, isWindowStateChanged = true)
 
-            // 调度四角落离线 OCR 视觉兜底：仅在控件树未命中时触发（分别在 delay 与 delay+850ms 各最多看一次）
+            // 调度四角落离线 OCR 视觉兜底：仅在控件树未命中时触发（覆盖快/中/慢三档开屏渲染时机）
             if (cfg.enableFourCornerVisualFallback) {
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs)
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs + 850L)
+                scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs + 1800L)
             }
             return
         }

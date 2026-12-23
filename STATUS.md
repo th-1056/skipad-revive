@@ -31,6 +31,10 @@
     2. **纯事件驱动（0 后台定时器）**：移除 `SkipAdDaemon` 原每秒 1 次的 `scheduleAtFixedRate` 轮询（每天减少 86,400 次唤醒），配置热更新改为收到窗口事件时按需懒检查，息屏期 0 唤醒；补充 `com.lbe.security.miui`、`com.miui.contentextension`、`com.miui.voiceassist`、`com.android.intentresolver` 到瞬态忽略表。
     3. **零常驻双触发自启**：`service.d/skipad_revive.sh` 保持一次性拉起后立即 `exit 0`（零常驻 shell）；新增清单接收器 `BootAndUpgradeReceiver`（仅响应 `BOOT_COMPLETED` 首次解锁单次兜底与 `MY_PACKAGE_REPLACED` APK 覆盖升级自动平滑重启，执行完即销毁）。
   - 小米 15 真机验证通过：`com.google.mlkit.internal.xml` 已落盘至 `/data/user_de/0/`，`service.d` 一次拉起后零残留脚本，`SkipAdDaemon` 正常运行（`ocrReady: true`）。
+- 2026-12-23 发布 **v1.0.3-alpha** 针对酷安（`com.coolapk.market`）等“顶部诱导陷阱 + 背景叠字圆形跳过 + 慢加载 + 底层列表假滚动”开屏专项加固：
+  - `FourCornerVisualRecognizer.kt`：四角落裁剪缩放从 `0.6x` 提升至 `0.85x` 保证低对比度白底灰字清晰度；新增 `line.elements` 词级精细匹配与粘连拆词兜底，避免背景大字粘行导致漏判。
+  - `SkipAdDaemon.kt`：收紧 `TYPE_VIEW_SCROLLED` 提前收窗条件（需实际滚离顶部或明显位移且停留 ≥ 800ms，屏蔽酷安底层 `RecyclerView` 初始化假滚动）；新增第 3 轮延迟视觉兜底（`+1800ms`）覆盖慢加载开屏；新增 `--test-image` 离线单图真机 OCR 回归测试入口。
+  - 小米 15 真机验证通过：使用酷安实拍开屏原图跑 `--test-image`，**54ms** 精准命中白圈 `跳过` 中心（`norm=(0.904, 0.154)`），完全忽略顶部 `立即进入 >>` 陷阱；同时核实 `v1.0.2-alpha` 开机自启当日 4/4 全部一次拉起成功。
 
 ## 下一步
 - 日常使用中收集遇到的漏跳或新型弹窗（如摇一摇/特殊布局），按需微调正则、中下部弹窗关闭逻辑或补充极简规则。
@@ -57,3 +61,4 @@
 | 2026-12-01 | antigravity | v1.0.1-alpha：修复应用内正常浏览误触（收紧倒计时正则与词根、滑动/跳过即收窗、隔离瞬态系统浮层与短时回切冷却），小米 15 正反双测通过 |
 | 2026-12-03 | antigravity | 清理 `scripts/rollback.ps1`（移入回收站并同步移除文档引用），双推 GitHub 与 Forgejo |
 | 2026-12-15 | antigravity | v1.0.2-alpha：切换 ML Kit 至 DE 存储根治重启锁屏期 FBE 崩溃、移除内部 1s 轮询定时器改为纯事件驱动、新增零常驻 `BootAndUpgradeReceiver`，小米 15 无线实测通过 |
+| 2026-12-23 | antigravity | v1.0.3-alpha：升级四角落 0.85x 词级 OCR 抠词、3 轮视觉兜底与防假滚动收窗，酷安实拍原图真机实测 54ms 精准命中白圈“跳过” |

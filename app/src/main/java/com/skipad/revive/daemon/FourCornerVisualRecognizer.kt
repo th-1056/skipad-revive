@@ -172,11 +172,11 @@ class FourCornerVisualRecognizer(
         if (screenW < 200 || screenH < 200) return null
 
         val crops = FourCornerGeometry.cornerCropRects(screenW, screenH)
-        // 为兼顾识别率与速度，将每个角落适当缩放到 0.6 倍（1200x2670 屏幕上每角约 273x328，拼接图仅 ~566x676）
-        val scale = if (screenW >= 1000) 0.6f else 0.85f
+        // 使用 0.85 倍缩放：在保持单次推理低延迟（~80ms）的同时，确保白底灰字圆形“跳过”等低对比度小字清晰可辨
+        val scale = if (screenW >= 1000) 0.85f else 1.0f
         val tileW = (crops.maxOf { it.second.width() } * scale).toInt().coerceAtLeast(64)
         val tileH = (crops.maxOf { it.second.height() } * scale).toInt().coerceAtLeast(64)
-        val gap = 20
+        val gap = 24
 
         // 2x2 拼接布局：
         // [0] TOP_RIGHT     [1] BOTTOM_RIGHT
@@ -219,8 +219,39 @@ class FourCornerVisualRecognizer(
             for (block in visionText.textBlocks) {
                 for (line in block.lines) {
                     val lineText = line.text.trim()
-                    val box = line.boundingBox ?: continue
-                    if (!SkipMatcher.isMatchSkipText(lineText, config)) continue
+                    val lineBox = line.boundingBox
+
+                    // 1. 优先整行匹配（如 "跳过"、"5s|跳过"、"3s 跳过广告"）
+                    var hitText: String? = null
+                    var hitBox: Rect? = null
+                    if (lineBox != null && SkipMatcher.isMatchSkipText(lineText, config)) {
+                        hitText = lineText
+                        hitBox = lineBox
+                    } else {
+                        // 2. 词级（element）精细匹配：解决酷安等开屏把圆形“跳过”直接叠在背景大字（如“大额红包”）旁导致的整行粘连
+                        for (el in line.elements) {
+                            val elText = el.text.trim()
+                            val elBox = el.boundingBox ?: continue
+                            if (SkipMatcher.isMatchSkipText(elText, config)) {
+                                hitText = elText
+                                hitBox = elBox
+                                break
+                            }
+                            // 极端粘连兜底：单个 token 末尾直接粘着“跳过”（如 "红包跳过"）且不属于负向词时，取其右半部分作为按钮框
+                            val cleanEl = elText.replace(" ", "")
+                            if (cleanEl.endsWith("跳过") && cleanEl.length in 3..6 &&
+                                config.negativeKeywords.none { cleanEl.contains(it, ignoreCase = true) }
+                            ) {
+                                val skipWidth = (elBox.width() * (2f / cleanEl.length)).toInt().coerceAtLeast(16)
+                                hitText = "跳过(拆词:$elText)"
+                                hitBox = Rect((elBox.right - skipWidth).coerceAtLeast(elBox.left), elBox.top, elBox.right, elBox.bottom)
+                                break
+                            }
+                        }
+                    }
+
+                    val box = hitBox ?: continue
+                    val matchedText = hitText ?: continue
 
                     // 根据中心点反查所属角落，再线性映射回原屏绝对坐标
                     val cx = box.centerX()
@@ -243,7 +274,7 @@ class FourCornerVisualRecognizer(
                         val elapsed = System.currentTimeMillis() - startMs
                         return VisualMatchResult(
                             corner = mapping.corner,
-                            recognizedText = lineText,
+                            recognizedText = matchedText,
                             screenRect = screenRect,
                             elapsedMs = elapsed
                         )
