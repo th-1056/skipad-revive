@@ -41,21 +41,31 @@ class FourCornerVisualRecognizer(
     var initError: String? = null
         private set
 
+    @Volatile
     private var recognizer: TextRecognizer? = null
+    @Volatile
+    private var mlKitInitialized: Boolean = false
+    private val lifecycleLock = Any()
 
     /**
-     * 必须在主线程（Looper.getMainLooper()）上准备 PackageContext，随后初始化离线 ML Kit OCR。
+     * 按需懒加载离线 ML Kit OCR。
+     * 必须在主线程（Looper.getMainLooper()）上准备 PackageContext，随后初始化 TextRecognizer；
+     * 支持空闲释放后的重复按需初始化。
      */
-    fun init(appContext: Context? = null): Boolean {
+    fun init(appContext: Context? = null): Boolean = synchronized(lifecycleLock) {
+        if (isReady && recognizer != null) return true
         return try {
             val ctx = appContext ?: createAppContextForDaemon()
-            MlKitContext.initializeIfNeeded(ctx)
+            if (!mlKitInitialized) {
+                MlKitContext.initializeIfNeeded(ctx)
+                mlKitInitialized = true
+            }
             recognizer = TextRecognition.getClient(
                 ChineseTextRecognizerOptions.Builder().build()
             )
             isReady = true
             initError = null
-            logger("FourCornerVisualRecognizer initialized (offline Chinese+Latin ML Kit OCR ready)")
+            logger("FourCornerVisualRecognizer lazy-initialized (offline Chinese+Latin ML Kit OCR ready)")
             true
         } catch (t: Throwable) {
             val root = unwrapCause(t)
@@ -290,12 +300,16 @@ class FourCornerVisualRecognizer(
         }
     }
 
-    fun close() {
+    fun close(reason: String? = null) = synchronized(lifecycleLock) {
+        val hadClient = recognizer != null || isReady
         try {
             recognizer?.close()
         } catch (_: Throwable) {
         }
         recognizer = null
         isReady = false
+        if (hadClient && !reason.isNullOrBlank()) {
+            logger("FourCornerVisualRecognizer released ($reason)")
+        }
     }
 }

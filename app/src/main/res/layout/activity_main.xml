@@ -148,7 +148,7 @@
                     android:id="@+id/swVisualFallback"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="四角落离线 OCR 截屏兜底（应对自绘无节点开屏）" />
+                    android:text="四角落离线 OCR 截屏兜底（按需加载，空闲自动释放）" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/swTeenPopup"

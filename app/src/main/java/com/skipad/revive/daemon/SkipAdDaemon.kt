@@ -1,8 +1,10 @@
 package com.skipad.revive.daemon
 
 import android.graphics.Rect
+import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.system.Os
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.skipad.revive.shared.DaemonPaths
@@ -15,8 +17,10 @@ import java.io.FileWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -34,10 +38,14 @@ object SkipAdDaemon {
     private const val APP_PACKAGE = "com.skipad.revive"
     private const val REENTRY_COOLDOWN_MS = 10_000L
     private const val SCROLL_GUARD_MIN_STAY_MS = 800L
+    private const val MAX_LOG_BYTES = 256L * 1024L
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val logLock = Any()
 
-    // 瞬态系统浮层与系统组件：弹出/消失时绝不改写 currentPackage，防止浏览中途因调音量/通知/负一屏/权限框/传送门而重开 5.5 秒开屏窗
+    // 瞬态系统浮层、系统组件与背屏中心：弹出/刷新时绝不改写 currentPackage，防止浏览中途因背屏/安全中心/音量条/通知/权限框而重开 5.5 秒开屏窗
     private val TRANSIENT_SYSTEM_PACKAGES = setOf(
+        "android",
+        "com.xiaomi.subscreencenter",
         "com.android.systemui",
         "miui.systemui.plugin",
         "com.miui.misound",
@@ -50,13 +58,18 @@ object SkipAdDaemon {
         "com.miui.securityinputmethod",
         "com.miui.contentextension",
         "com.miui.voiceassist",
+        "com.miui.securitycenter",
+        "com.miui.securitycore",
         "com.lbe.security.miui",
+        "com.android.packageinstaller",
+        "com.miui.packageinstaller",
         "com.android.intentresolver",
         "com.android.shell",
         "com.android.quicksearchbox",
         "com.android.permissioncontroller",
         "com.google.android.gms",
-        "com.sukisu.ultra"
+        "com.sukisu.ultra",
+        "com.resukisu.resukisu"
     )
 
     private val LAUNCHER_PACKAGES = setOf(
@@ -77,6 +90,7 @@ object SkipAdDaemon {
 
     private lateinit var bridge: UiAutomationBridge
     private lateinit var visualRecognizer: FourCornerVisualRecognizer
+    private lateinit var mainHandler: Handler
 
     @Volatile
     private var config: SkipConfig = SkipConfig()
@@ -107,6 +121,8 @@ object SkipAdDaemon {
 
     private val scanInFlight = AtomicBoolean(false)
     private val visualInFlight = AtomicBoolean(false)
+    private val ocrReleaseLock = Any()
+    private var ocrIdleReleaseFuture: ScheduledFuture<*>? = null
 
     private val startedAtMs = System.currentTimeMillis()
     private val totalSkips = AtomicInteger(0)
@@ -118,6 +134,7 @@ object SkipAdDaemon {
 
     @Volatile
     private var cachedPkgContext: android.content.Context? = null
+    private val pkgContextPrepared = AtomicBoolean(false)
     private val housekeepInFlight = AtomicBoolean(false)
 
     @JvmStatic
@@ -133,7 +150,9 @@ object SkipAdDaemon {
             return
         }
 
-        val mainThread = Looper.getMainLooper().thread
+        val mainLooper = Looper.getMainLooper()
+        val mainThread = mainLooper.thread
+        mainHandler = Handler(mainLooper)
 
         // 全局后台线程异常隔离墙：替换 app_process 默认的 KillApplicationHandler，
         // 防止第三方库（如 ML Kit 内部辅助 HandlerThread）偶发非致命异常直接杀死整个守护进程。
@@ -150,7 +169,7 @@ object SkipAdDaemon {
         writePidFile()
         reloadConfig(force = true)
 
-        log("=== SkipAdDaemon starting (pid=${Process.myPid()}, uid=${Process.myUid()}) ===")
+        log("=== SkipAdDaemon starting (pid=${Process.myPid()}, uid=${Process.myUid()}, enableOcr=${config.enableOcr}) ===")
 
         bridge = UiAutomationBridge(::log)
         if (!bridge.connect()) {
@@ -162,36 +181,27 @@ object SkipAdDaemon {
         detectScreenSize()
         log("Detected screen size: ${screenW}x${screenH}")
 
+        // OCR 改为严格按需懒加载：启动阶段不初始化 ActivityThread/ML Kit/GPU 上下文，
+        // 仅当 enableOcr=true 且控件树未能命中真实开屏时才按需初始化，并在空闲后自动释放。
         visualRecognizer = FourCornerVisualRecognizer(APP_PACKAGE, ::log)
-        // ActivityThread.systemMain() 必须在主线程执行；拿到 DE PackageContext 后交由后台线程初始化 ML Kit
-        cachedPkgContext = try {
-            visualRecognizer.createAppContextForDaemon()
-        } catch (t: Throwable) {
-            val cause = t.cause ?: t
-            log("createAppContextForDaemon warning: ${cause.javaClass.simpleName}: ${cause.message}")
-            null
-        }
-        visualWorker.execute {
-            visualRecognizer.init(cachedPkgContext)
-            writeStatsFile()
-        }
 
         bridge.setOnAccessibilityEventListener { event ->
             onAccessibilityEvent(event)
         }
 
         // 纯事件驱动架构（零后台轮询定时器）：
-        // 配置热更新与节点抓取改为在收到真实窗口事件时按需懒检查，息屏与空闲期间 0 定时器唤醒。
+        // 配置热更新与节点抓取改为在收到真实主屏窗口事件时按需懒检查，息屏与空闲期间 0 定时器唤醒。
 
         Runtime.getRuntime().addShutdownHook(Thread {
             log("Shutdown hook triggered, disconnecting UiAutomation...")
-            visualRecognizer.close()
+            cancelScheduledOcrRelease()
+            visualRecognizer.close("shutdown")
             bridge.disconnect()
             File(DaemonPaths.PID_FILE).delete()
         })
 
         writeStatsFile()
-        log("SkipAdDaemon is now live (event-driven, 0 background timers) and watching all 4 corners.")
+        log("SkipAdDaemon is now live (event-driven, displayId=0 filter, lazy OCR=${config.enableOcr}).")
         Looper.loop()
     }
 
@@ -247,12 +257,16 @@ object SkipAdDaemon {
 
     private fun isTransientOverlay(pkg: String): Boolean {
         return pkg in TRANSIENT_SYSTEM_PACKAGES ||
+            pkg.startsWith("com.xiaomi.subscreen") ||
             pkg.contains("inputmethod") ||
             pkg.contains("fcitx") ||
             pkg.startsWith("com.miui.accessibility")
     }
 
     private fun onAccessibilityEvent(event: AccessibilityEvent) {
+        // 严格过滤非主屏事件（displayId != 0）：双屏背屏刷新直接丢弃，不改写前台会话也不触发配置检查
+        if (!bridge.isEventFromDefaultDisplay(event)) return
+
         val now = System.currentTimeMillis()
         maybeTriggerHousekeep(now)
 
@@ -278,7 +292,7 @@ object SkipAdDaemon {
         }
 
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != currentPackage) {
-            // 排除系统音量条/输入法/悬浮通知/负一屏等瞬态浮层，绝不改写当前主 App 会话
+            // 排除系统音量条/输入法/悬浮通知/负一屏/安全中心/背屏中心等瞬态浮层，绝不改写当前主 App 会话
             if (isTransientOverlay(pkg)) {
                 return
             }
@@ -294,7 +308,7 @@ object SkipAdDaemon {
             sessionSkipped = false
             sessionPopupClosed = false
 
-            if (pkg in cfg.whitelistPackages || pkg in LAUNCHER_PACKAGES) {
+            if (pkg in LAUNCHER_PACKAGES || cfg.isPackageIgnored(pkg)) {
                 splashWindowUntilMs = 0L
                 return
             }
@@ -314,8 +328,8 @@ object SkipAdDaemon {
 
             triggerTreeScan(pkg, sid, isWindowStateChanged = true)
 
-            // 调度四角落离线 OCR 视觉兜底：仅在控件树未命中时触发（覆盖快/中/慢三档开屏渲染时机）
-            if (cfg.enableFourCornerVisualFallback) {
+            // 调度四角落离线 OCR 视觉兜底：仅当显式开启 enableOcr 且纯控件树未命中时按需懒加载触发
+            if (cfg.enableOcr) {
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs)
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs + 850L)
                 scheduleVisualFallback(pkg, sid, cfg.visualFallbackDelayMs + 1800L)
@@ -323,7 +337,7 @@ object SkipAdDaemon {
             return
         }
 
-        if (pkg != currentPackage || pkg in cfg.whitelistPackages || isTransientOverlay(pkg)) return
+        if (pkg != currentPackage || cfg.isPackageIgnored(pkg) || isTransientOverlay(pkg)) return
 
         val inSplash = now <= splashWindowUntilMs
         val isWindowChange = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
@@ -402,19 +416,68 @@ object SkipAdDaemon {
         }
     }
 
+    private fun ensurePkgContext(): android.content.Context? {
+        if (pkgContextPrepared.get()) return cachedPkgContext
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                if (pkgContextPrepared.compareAndSet(false, true)) {
+                    cachedPkgContext = visualRecognizer.createAppContextForDaemon()
+                }
+            } catch (t: Throwable) {
+                val cause = t.cause ?: t
+                log("createAppContextForDaemon warning: ${cause.javaClass.simpleName}: ${cause.message}")
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(2500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return cachedPkgContext
+    }
+
+    private fun cancelScheduledOcrRelease() {
+        synchronized(ocrReleaseLock) {
+            ocrIdleReleaseFuture?.cancel(false)
+            ocrIdleReleaseFuture = null
+        }
+    }
+
+    private fun scheduleOcrIdleRelease(delayMs: Long) {
+        synchronized(ocrReleaseLock) {
+            ocrIdleReleaseFuture?.cancel(false)
+            ocrIdleReleaseFuture = visualWorker.schedule({
+                if (visualInFlight.get()) {
+                    scheduleOcrIdleRelease(delayMs)
+                    return@schedule
+                }
+                if (::visualRecognizer.isInitialized && visualRecognizer.isReady) {
+                    visualRecognizer.close("idle ${delayMs / 1000L}s")
+                    writeStatsFile()
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     private fun scheduleVisualFallback(pkg: String, sid: Long, delayMs: Long) {
         visualWorker.schedule({
             if (!visualInFlight.compareAndSet(false, true)) return@schedule
             try {
                 val cfg = config
-                if (!cfg.enabled || !cfg.enableFourCornerVisualFallback) return@schedule
+                if (!cfg.enabled || !cfg.enableOcr) return@schedule
                 if (pkg != currentPackage || sid != currentSessionId || sessionSkipped) return@schedule
-                if (!visualRecognizer.isReady) {
-                    if (!visualRecognizer.init(cachedPkgContext)) return@schedule
-                    writeStatsFile()
-                }
                 if (System.currentTimeMillis() > splashWindowUntilMs) return@schedule
                 if (System.currentTimeMillis() - lastSkipAtMs < cfg.postSkipCooldownMs) return@schedule
+
+                cancelScheduledOcrRelease()
+                if (!visualRecognizer.isReady) {
+                    val ctx = ensurePkgContext()
+                    if (!visualRecognizer.init(ctx)) return@schedule
+                    writeStatsFile()
+                }
 
                 val bmp = bridge.takeScreenshot() ?: return@schedule
                 try {
@@ -448,6 +511,9 @@ object SkipAdDaemon {
                     }
                 } finally {
                     bmp.recycle()
+                    if (visualRecognizer.isReady) {
+                        scheduleOcrIdleRelease(cfg.ocrIdleReleaseMs)
+                    }
                 }
             } catch (t: Throwable) {
                 log("Visual fallback error ($pkg): ${t.message}")
@@ -477,6 +543,12 @@ object SkipAdDaemon {
     }
 
     private fun detectScreenSize() {
+        val displaySize = bridge.getDefaultDisplaySize()
+        if (displaySize != null) {
+            screenW = displaySize.first
+            screenH = displaySize.second
+            return
+        }
         val shot = bridge.takeScreenshot()
         if (shot != null) {
             screenW = shot.width
@@ -545,9 +617,40 @@ object SkipAdDaemon {
         }
         val mtime = file.lastModified()
         if (force || mtime != lastConfigMtime) {
-            config = SkipConfig.loadFromFile(file)
-            lastConfigMtime = mtime
-            log("Config reloaded (enabled=${config.enabled}, splashWindow=${config.splashWindowMs}ms, visual4Corner=${config.enableFourCornerVisualFallback}, rules=${config.customRules.size})")
+            val prevOcrEnabled = config.enableOcr
+            val raw = try { file.readText(Charsets.UTF_8) } catch (_: Throwable) { "" }
+            config = if (raw.isNotBlank()) {
+                try { SkipConfig.fromJsonString(raw) } catch (_: Throwable) { SkipConfig() }
+            } else {
+                SkipConfig()
+            }
+            // 旧版 config.json 缺少 enableOcr 字段时补全最新配置键（保留用户原有规则与白名单），方便直接查看与手改
+            if (raw.isNotBlank() && !raw.contains("\"enableOcr\"")) {
+                try {
+                    file.writeText(config.toJsonString(), Charsets.UTF_8)
+                    chmodWorldReadable(DaemonPaths.CONFIG_FILE)
+                } catch (_: Throwable) {
+                }
+            }
+            lastConfigMtime = file.lastModified()
+            log(
+                "Config reloaded (enabled=${config.enabled}, splashWindow=${config.splashWindowMs}ms, " +
+                    "enableOcr=${config.enableOcr}, ocrIdleRelease=${config.ocrIdleReleaseMs}ms, " +
+                    "builtinIgnore=${config.useBuiltinIgnoreList}, targetOnly=${config.targetOnlyMode}, rules=${config.customRules.size})"
+            )
+            if (!config.enableOcr && ::visualRecognizer.isInitialized) {
+                cancelScheduledOcrRelease()
+                if (visualRecognizer.isReady) {
+                    visualWorker.execute {
+                        visualRecognizer.close("config disabled")
+                        writeStatsFile()
+                    }
+                } else if (!force && prevOcrEnabled) {
+                    writeStatsFile()
+                }
+            } else if (!force && prevOcrEnabled != config.enableOcr) {
+                writeStatsFile()
+            }
         }
     }
 
@@ -557,10 +660,12 @@ object SkipAdDaemon {
         lastSkipText = "${ev.packageName} [${ev.method}] ${ev.detail}$idTag (${ev.latencyMs}ms @ ${ev.clickX},${ev.clickY})"
         log("SKIPPED -> $lastSkipText")
         try {
-            FileWriter(DaemonPaths.EVENTS_FILE, true).use { fw ->
+            val f = File(DaemonPaths.EVENTS_FILE)
+            val created = !f.exists()
+            FileWriter(f, true).use { fw ->
                 fw.append(ev.toJsonLine()).append('\n')
             }
-            chmodWorldReadable(DaemonPaths.EVENTS_FILE)
+            if (created) chmodWorldReadable(DaemonPaths.EVENTS_FILE)
         } catch (_: Throwable) {
         }
         writeStatsFile()
@@ -576,6 +681,7 @@ object SkipAdDaemon {
                 put("totalSkips", totalSkips.get())
                 put("treeSkips", treeSkips.get())
                 put("visualSkips", visualSkips.get())
+                put("ocrEnabled", config.enableOcr)
                 put("ocrReady", if (::visualRecognizer.isInitialized) visualRecognizer.isReady else false)
                 put("ocrError", if (::visualRecognizer.isInitialized) visualRecognizer.initError ?: "" else "")
                 put("lastSkip", lastSkipText)
@@ -590,7 +696,7 @@ object SkipAdDaemon {
     private fun ensureBaseDir() {
         val dir = File(DaemonPaths.BASE_DIR)
         if (!dir.exists()) dir.mkdirs()
-        chmod(DaemonPaths.BASE_DIR, "755")
+        chmod(DaemonPaths.BASE_DIR, 493) // 0755
     }
 
     private fun writePidFile() {
@@ -601,22 +707,34 @@ object SkipAdDaemon {
     private fun log(msg: String) {
         val line = "${timeFmt.format(Date())} $msg"
         println(line)
-        try {
-            val f = File(DaemonPaths.LOG_FILE)
-            if (f.exists() && f.length() > 512 * 1024) {
-                f.writeText("")
+        synchronized(logLock) {
+            try {
+                val f = File(DaemonPaths.LOG_FILE)
+                var needChmod = !f.exists()
+                if (f.exists() && f.length() >= MAX_LOG_BYTES) {
+                    val old = File(DaemonPaths.LOG_OLD_FILE)
+                    if (old.exists()) old.delete()
+                    if (!f.renameTo(old)) {
+                        f.writeText("")
+                    } else {
+                        chmodWorldReadable(DaemonPaths.LOG_OLD_FILE)
+                    }
+                    needChmod = true
+                }
+                FileWriter(f, true).use { it.append(line).append('\n') }
+                if (needChmod) {
+                    chmodWorldReadable(DaemonPaths.LOG_FILE)
+                }
+            } catch (_: Throwable) {
             }
-            FileWriter(f, true).use { it.append(line).append('\n') }
-            chmodWorldReadable(DaemonPaths.LOG_FILE)
-        } catch (_: Throwable) {
         }
     }
 
-    private fun chmodWorldReadable(path: String) = chmod(path, "644")
+    private fun chmodWorldReadable(path: String) = chmod(path, 420) // 0644
 
-    private fun chmod(path: String, mode: String) {
+    private fun chmod(path: String, mode: Int) {
         try {
-            Runtime.getRuntime().exec(arrayOf("chmod", mode, path)).waitFor()
+            Os.chmod(path, mode)
         } catch (_: Throwable) {
         }
     }

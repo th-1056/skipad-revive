@@ -15,6 +15,7 @@ data class DaemonStats(
     val totalSkips: Int = 0,
     val treeSkips: Int = 0,
     val visualSkips: Int = 0,
+    val ocrEnabled: Boolean = false,
     val ocrReady: Boolean = false,
     val ocrError: String = "",
     val lastSkip: String = "暂无记录",
@@ -152,6 +153,7 @@ object RootDaemonController {
                 totalSkips = o.optInt("totalSkips", 0),
                 treeSkips = o.optInt("treeSkips", 0),
                 visualSkips = o.optInt("visualSkips", 0),
+                ocrEnabled = o.optBoolean("ocrEnabled", false),
                 ocrReady = o.optBoolean("ocrReady", false),
                 ocrError = o.optString("ocrError", ""),
                 lastSkip = o.optString("lastSkip", "暂无记录"),
@@ -176,7 +178,7 @@ object RootDaemonController {
     }
 
     fun clearLogs() {
-        runSu(": > ${DaemonPaths.LOG_FILE}; : > ${DaemonPaths.EVENTS_FILE}")
+        runSu(": > ${DaemonPaths.LOG_FILE}; rm -f ${DaemonPaths.LOG_OLD_FILE}; : > ${DaemonPaths.EVENTS_FILE}")
     }
 
     private const val BOOT_SCRIPT_PATH = "/data/adb/service.d/skipad_revive.sh"

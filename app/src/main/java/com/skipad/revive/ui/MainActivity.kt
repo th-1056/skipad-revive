@@ -53,10 +53,12 @@ class MainActivity : AppCompatActivity() {
 
         val saveSwitchChange = {
             if (!suppressSwitchCallbacks) {
+                val ocrOn = binding.swVisualFallback.isChecked
                 val updated = currentConfig.copy(
                     enabled = binding.swEnabled.isChecked,
                     enableCornerIdHeuristic = binding.swCornerHeuristic.isChecked,
-                    enableFourCornerVisualFallback = binding.swVisualFallback.isChecked,
+                    enableOcr = ocrOn,
+                    enableFourCornerVisualFallback = ocrOn,
                     enableTeenPopupSkip = binding.swTeenPopup.isChecked,
                     preferGestureClick = binding.swPreferGesture.isChecked
                 )
@@ -136,7 +138,7 @@ class MainActivity : AppCompatActivity() {
             suppressSwitchCallbacks = true
             binding.swEnabled.isChecked = cfg.enabled
             binding.swCornerHeuristic.isChecked = cfg.enableCornerIdHeuristic
-            binding.swVisualFallback.isChecked = cfg.enableFourCornerVisualFallback
+            binding.swVisualFallback.isChecked = cfg.enableOcr
             binding.swTeenPopup.isChecked = cfg.enableTeenPopupSkip
             binding.swPreferGesture.isChecked = cfg.preferGestureClick
             binding.swBootAutoStart.isChecked = bootAuto
@@ -151,9 +153,10 @@ class MainActivity : AppCompatActivity() {
                 binding.tvStatusBadge.text = "守护进程运行中（PID ${stats.pid}）"
                 binding.tvStatusBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_running))
                 val ocrText = when {
-                    stats.ocrReady -> "四角落离线 OCR 已就绪"
-                    stats.ocrError.isNotBlank() -> "四角落 OCR 未就绪（${stats.ocrError.take(60)}）"
-                    else -> "四角落离线 OCR 初始化中..."
+                    !cfg.enableOcr -> "离线 OCR 已关闭（纯控件树低内存模式）"
+                    stats.ocrReady -> "离线 OCR 活跃中（空闲自动释放）"
+                    stats.ocrError.isNotBlank() -> "离线 OCR 异常（${stats.ocrError.take(60)}）"
+                    else -> "离线 OCR 待命（按需懒加载）"
                 }
                 binding.tvStatusDetail.text = buildString {
                     append("累计跳过：${stats.totalSkips} 次（控件树 ${stats.treeSkips} / 四角落视觉 ${stats.visualSkips}）\n")

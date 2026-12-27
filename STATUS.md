@@ -35,6 +35,11 @@
   - `FourCornerVisualRecognizer.kt`：四角落裁剪缩放从 `0.6x` 提升至 `0.85x` 保证低对比度白底灰字清晰度；新增 `line.elements` 词级精细匹配与粘连拆词兜底，避免背景大字粘行导致漏判。
   - `SkipAdDaemon.kt`：收紧 `TYPE_VIEW_SCROLLED` 提前收窗条件（需实际滚离顶部或明显位移且停留 ≥ 800ms，屏蔽酷安底层 `RecyclerView` 初始化假滚动）；新增第 3 轮延迟视觉兜底（`+1800ms`）覆盖慢加载开屏；新增 `--test-image` 离线单图真机 OCR 回归测试入口。
   - 小米 15 真机验证通过：使用酷安实拍开屏原图跑 `--test-image`，**54ms** 精准命中白圈 `跳过` 中心（`norm=(0.904, 0.154)`），完全忽略顶部 `立即进入 >>` 陷阱；同时核实 `v1.0.2-alpha` 开机自启当日 4/4 全部一次拉起成功。
+- 2026-12-27 发布 **v1.0.4-alpha** 修复双屏设备事件风暴、OCR 高内存常驻（227 MB PSS）与日志轮转问题（小米 17 Pro `pandora`, HyperOS 4 / Android 17 实测验证）：
+  - **主屏过滤与内置跳过名单**：`UiAutomationBridge.kt` 新增 `isEventFromDefaultDisplay(event)`（优先 `event.displayId == 0`，缺失时按 `windowId` 查 `windowsOnAllDisplays` 缓存）并在 `getActiveWindowRoots()` 强制限定 `displayId == 0`；`SkipAdDaemon.kt` 将 `com.xiaomi.subscreencenter`（及 `com.xiaomi.subscreen*` 前缀）、`android`、`com.miui.securitycenter`、`com.resukisu.resukisu` 等纳入瞬态浮层隔离表；`SkipConfig.kt` 新增内置默认跳过名单 `BUILTIN_IGNORE_PACKAGES`（由 `useBuiltinIgnoreList` 控制，含背屏/系统 UI/桌面/安全中心/商店/无开屏工具，对已有旧配置自动生效）以及可选白名单模式（`targetOnlyMode` + `targetPackages`）。
+  - **OCR 按需懒加载 + 空闲释放 + 默认关闭**：`SkipConfig.kt` 新增 `enableOcr`（默认 `false`，旧配置缺失时自动补全为 `false`）与 `ocrIdleReleaseMs`（默认 30s）；移除启动阶段预加载 `ActivityThread`/ML Kit 与启动截屏（改用 `DisplayManagerGlobal` 读取主屏分辨率）；仅在 `enableOcr=true` 且控件树未命中开屏时于主线程按需准备上下文并加载 `TextRecognizer`，空闲超时或热关闭配置后自动 `close()` 释放。
+  - **日志 256 KB 轮转与系统调用权限**：`SkipAdDaemon.kt` 的 `log()` 加锁并在达到 256 KB 时轮转为单份 `daemon.log.old`，同时用 `android.system.Os.chmod` 替代原先每行日志 fork 一次 `chmod` 子进程的开销。
+  - **小米 17 Pro (`pandora`) 真机实测对比**：升级前 PID `10147` TOTAL PSS `227.3 MB`（Native Heap `94.6 MB`、GPU/EGL `26.7 MB`、54 线程、118 FD）→ 升级后 PID `26883` Native Heap 降至 `4.98 MB`（-94.7%）、GPU/EGL `0 KB`（`kgsl-3d0` / `mlkit` 均未加载）、线程 `17`、FD `79`、应用私有脏页仅 ~13 MB（刚启动含 ART boot image 与 `.apk`/`.so` 干净页 TOTAL PSS `74.8 MB`，稳态回收后 ~25–35 MB）；256 KB 轮转与零网络权限（`aapt2`）均实测通过。
 
 ## 下一步
 - 日常使用中收集遇到的漏跳或新型弹窗（如摇一摇/特殊布局），按需微调正则、中下部弹窗关闭逻辑或补充极简规则。
@@ -62,3 +67,4 @@
 | 2026-12-03 | antigravity | 清理 `scripts/rollback.ps1`（移入回收站并同步移除文档引用），双推 GitHub 与 Forgejo |
 | 2026-12-15 | antigravity | v1.0.2-alpha：切换 ML Kit 至 DE 存储根治重启锁屏期 FBE 崩溃、移除内部 1s 轮询定时器改为纯事件驱动、新增零常驻 `BootAndUpgradeReceiver`，小米 15 无线实测通过 |
 | 2026-12-23 | antigravity | v1.0.3-alpha：升级四角落 0.85x 词级 OCR 抠词、3 轮视觉兜底与防假滚动收窗，酷安实拍原图真机实测 54ms 精准命中白圈“跳过” |
+| 2026-12-27 | antigravity | v1.0.4-alpha：过滤双屏副屏事件（displayId=0）与背屏/系统/商店包、OCR 改为默认关闭+按需懒加载+空闲释放、日志 256KB `.old` 轮转与 `Os.chmod` 优化，小米 17 Pro 实测 Native Heap 由 94.6MB 降至 4.98MB、GPU 显存归零 |
